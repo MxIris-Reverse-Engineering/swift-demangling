@@ -13,8 +13,8 @@ Pure Swift library for demangling (and remangling) Swift mangled symbols. Port o
 ## Build & Test
 
 ```bash
-swift package update && swift build 2>&1 | xcsift
-swift package update && swift test 2>&1 | xcsift
+swift package update && swift build
+swift package update && swift test
 ```
 
 Run a single test by name:
