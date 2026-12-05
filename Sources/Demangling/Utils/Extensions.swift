@@ -47,13 +47,8 @@ extension Array {
     }
 }
 
-/// NOTE: This extension is fileprivate to avoid clashing with CwlUtils (from which it is taken). If you want to use these functions outside this file, consider including CwlUtils.
+/// ASCII character classes, adapted from CwlUtils.
 extension UnicodeScalar {
-    /// Tests if the scalar is within a range
-    func isInRange(_ range: ClosedRange<UnicodeScalar>) -> Bool {
-        return range.contains(self)
-    }
-
     /// Tests if the scalar is a plain ASCII digit
     var isDigit: Bool {
         return ("0" ... "9").contains(self)
@@ -117,11 +112,6 @@ extension String {
 
         // 2. Uppercase the first character and concatenate it with the rest of the string.
         return first.uppercased() + dropFirst()
-    }
-
-    /// You can also create a mutating method if you want to change the string in place.
-    mutating func capitalizeFirstLetter() {
-        self = capitalizingFirstLetter
     }
 }
 
