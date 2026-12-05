@@ -449,4 +449,42 @@ struct LargeStackThreadPoolTests {
         #expect(completionCounter.current == submitterCount, "every item must run exactly once, somewhere")
         #expect(pool.currentWorkerCount == 0, "simulated spawn failure must leave no phantom workers")
     }
+
+    /// A blocking hop must survive a lost wakeup: an item queued while a
+    /// worker sleeps, with the signal that should have woken it gone.
+    ///
+    /// Seen once during the codebase audit of 2026-12-05: a full test run
+    /// stalled with 28 items in the default class pool's queue and all 46 of
+    /// its workers asleep in `condition.wait()`; one manual `broadcast` on the
+    /// pool's condition resumed it. The cause is not known — submission and
+    /// the worker's predicate check share one lock, so the code cannot lose a
+    /// signal on its own — and nine later full runs did not repeat it. The
+    /// pool here drops every signal, so the state is reached deterministically.
+    ///
+    /// Runs in a child process with an alarm: before the recovery the second
+    /// hop blocked forever.
+    @Test func aBlockedHopRecoversFromALostWakeup() async {
+        await #expect(processExitsWith: .success) {
+            alarm(30)
+            let pool = LargeStackThreadPool(dropsWakeupsForTesting: true)
+            let submitterClass = QOS_CLASS_USER_INITIATED
+
+            // The first hop creates the worker, which finds the item without
+            // a signal: a new worker checks the queue before it parks.
+            guard pool.runAndWait(allowingOverflow: false, submitterQualityOfService: submitterClass, {}) else { exit(2) }
+
+            // Only a parked worker needs the signal the pool drops. Waiting
+            // for it also keeps the next submission from spawning a second
+            // worker, which would find the item on its own.
+            while pool.currentIdleWorkerCount(for: submitterClass) == 0 {
+                usleep(1000)
+            }
+
+            let ran = Counter()
+            guard pool.runAndWait(allowingOverflow: false, submitterQualityOfService: submitterClass, {
+                ran.increment()
+            }) else { exit(3) }
+            exit(ran.current == 1 && pool.currentWorkerCount(for: submitterClass) == 1 ? 0 : 1)
+        }
+    }
 }

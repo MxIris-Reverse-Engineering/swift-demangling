@@ -279,6 +279,16 @@ demangler 里新的自递归，都要重跑一次环检测。只给打印函数�
 （exit test，修复前子进程 SIGBUS），以及 `UpstreamGuardParityTests.partialApplyForwardersNestAsTheToolchainNestsThem`
 （改成循环后树形仍与工具链逐字节一致）。
 
+### 十、同步跳转的丢唤醒兜底（2026-12-05）
+
+验证体检修复时，一次全量测试卡死在默认档类池：队列里有活，46 个 worker 全睡在条件变量上，手动
+`broadcast` 一次即恢复。成因未定位、之后也没有复现，详见 [KnownIssues 第 7 条](KnownIssues.md)。
+
+兜底放在等待方：`LargeStackThreadPool.runAndWait` 每秒醒一次，在锁内检查本档池「有排队、又有空闲 worker」，
+命中才 `broadcast` 并记日志。放在等待方而不是 worker 上，是因为空闲 worker 定时醒来会让一个空闲进程里
+几十条线程每秒都被调度，而等待方只在一次跳转超过一秒时才多做一次加锁检查。异步跳转和 task executor 的
+job 没有会超时的等待者，不在兜底范围内。回归测试：`LargeStackThreadPoolTests.aBlockedHopRecoversFromALostWakeup`。
+
 ## 曾经的方案与撤回原因
 
 首版（2026-07-28）用 `StackBudget` 按**剩余栈字节**做每层探针，并把「不足 64MB 一律

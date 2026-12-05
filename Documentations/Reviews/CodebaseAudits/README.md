@@ -9,7 +9,7 @@
 | Demangle | `Sources/Demangling/Main/Demangle/` | 4,854 | 2026-12-05 | `0d5ce10` | 0（#2、#3、#4 已于 2026-12-05 修复） |
 | Enums | `Sources/Demangling/Enums/` | 403 | 2026-12-05 | `0d5ce10` | 0（#6 已于 2026-12-05 修复） |
 | Store | `Sources/Demangling/Store/` | 3,659 | 2026-12-05 | `0d5ce10` | 0 |
-| Utils | `Sources/Demangling/Utils/` | 1,511 | 2026-12-05 | `0d5ce10` | 1（线程池丢唤醒，待复现；#7 已修） |
+| Utils | `Sources/Demangling/Utils/` | 1,511 | 2026-12-05 | `0d5ce10` | 1（线程池丢唤醒：成因未定位，已加兜底，KnownIssues 第 7 条） |
 | Node | `Sources/Demangling/Node/`（不含 `Printer/`） | 3,146 | 2026-12-05 | `0d5ce10` | 0 |
 | Printer | `Sources/Demangling/Node/Printer/` | 2,925 | 2026-12-05 | `0d5ce10` | 0（#1、#5 已于 2026-12-05 修复） |
 | Remangle | `Sources/Demangling/Main/Remangle/` | 6,534 | 从未（2026-12-05 只审了改动集） | — | — |
