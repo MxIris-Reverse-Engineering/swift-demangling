@@ -23,7 +23,9 @@ public enum SymbolicReference {
         case 0x09:
             return (.accessorFunctionReference, .direct)
         case 0x0A:
-            return (.uniqueExtendedExistentialTypeShape, .indirect)
+            // Direct, as upstream's table has it; this once read `.indirect`
+            // (codebase audit 2026-12-05).
+            return (.uniqueExtendedExistentialTypeShape, .direct)
         case 0x0B:
             return (.nonUniqueExtendedExistentialTypeShape, .direct)
         case 0x0C:

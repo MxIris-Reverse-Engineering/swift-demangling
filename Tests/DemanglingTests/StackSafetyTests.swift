@@ -472,4 +472,103 @@ struct StackSafetyTests {
         #expect(weakRoot == nil, "the root should be deallocated")
         #expect(weakInteriorNode == nil, "the whole subtree should be deallocated, not detached and leaked")
     }
+
+    // MARK: - Recursions the 2026-12-05 codebase audit found
+
+    /// Holds text produced on a thread the test controls.
+    final class TextBox: @unchecked Sendable {
+        var text = ""
+    }
+
+    /// Existential spellings under `.useExistentialAny` bypass `printName`,
+    /// because their keyword depends on the parent position and must stay out
+    /// of the fragment cache, and the three functions that print them —
+    /// `printExistentialConstraint`, `printExistentialMetatype` and
+    /// `printConstrainedExistential` — call one another. Nothing in that cycle
+    /// counted depth, so a chain of existential metatypes or of parameterized
+    /// existentials recursed without limit, where the same tree printed without
+    /// the option stops at `maxPrintDepth`.
+    ///
+    /// Demangled and printed on a 256MB thread, so the assertion is about the
+    /// depth limit and not about debug frames on an 8MB stack
+    /// (`KnownIssues.md` #4): before the fix every level printed and the marker
+    /// never appeared.
+    @Test(arguments: [
+        ("existential metatypes", "$sSi" + String(repeating: "Xp", count: 2000) + "D"),
+        ("parameterized existentials", "$s4test3fooyyAA1P_p" + String(repeating: "x1TRts_XP", count: 2000) + "lF"),
+    ])
+    func existentialSpellingsStopAtTheDepthLimit(shape: String, mangledName: String) {
+        let printedBox = TextBox()
+        Self.runOnThread(stackSize: Self.hostStackSize) {
+            guard let node = try? demangleAsNode(mangledName, internsSubtrees: false) else { return }
+            printedBox.text = node.print(using: DemangleOptions.default.union(.useExistentialAny))
+        }
+        #expect(printedBox.text.contains("<<too complex>>"), "a chain of \(shape) should stop at maxPrintDepth, as it does without the option")
+    }
+
+    /// `popTopLevelChildren` recursed once per partial-apply forwarder at the
+    /// front of a symbol. `TA` pushes a parameterless node without consuming
+    /// anything else, so a long run of it overflowed the stack from the default
+    /// entry point. Upstream's `Demangler::demangleSymbol` walks the same list
+    /// with a loop.
+    @Test func longRunOfPartialApplyForwardersDemanglesWithoutOverflowing() async {
+        await #expect(processExitsWith: .success) {
+            let forwarderCount = 200_000
+            guard let node = try? demangleAsNode("$s" + String(repeating: "TA", count: forwarderCount)) else { exit(1) }
+            // Each forwarder nests the rest of the symbol, as upstream's does.
+            var nestedForwarderCount = 0
+            var current = node.children.first
+            while let forwarder = current, forwarder.kind == .partialApplyForwarder {
+                nestedForwarderCount += 1
+                current = forwarder.children.first
+            }
+            exit(nestedForwarderCount == forwarderCount ? 0 : 1)
+        }
+    }
+
+    // MARK: - Pool saturation by blocking callers
+
+    /// Regression for the codebase audit's finding #7 (2026-12-05). When every
+    /// worker of a quality-of-service class is blocked inside `withLargeStack`,
+    /// waiting synchronously for a task whose `await print` must hop to a
+    /// large stack, the hop has to be able to grow the class past its
+    /// steady-state limit. Before the fix `executeAsync` submitted with
+    /// `allowingOverflow: false`, so the hop queued behind the blocked workers
+    /// and nothing was left to run it: the child sat deadlocked until the
+    /// alarm killed it.
+    ///
+    /// Runs in a child process with an alarm, so a deadlock fails the test
+    /// instead of hanging the suite.
+    @Test func blockedWorkersDoNotStrandTheAsyncPrintTheyWaitFor() async {
+        await #expect(processExitsWith: .success) {
+            alarm(30)
+            guard let node = try? demangleAsNode(StackSafetyTests.deeplyNestedOptionalSymbol(nestingDepth: 4)) else { exit(1) }
+            let blockedWorkerCount = LargeStackThreadPool.shared.steadyStateWorkerLimitForTesting
+            // Every submitter is on a worker before any task starts, so the
+            // class is saturated when the first hop arrives.
+            let everySubmitterIsOnAWorker = DispatchGroup()
+            let everySubmitterFinished = DispatchGroup()
+            for _ in 0 ..< blockedWorkerCount {
+                everySubmitterIsOnAWorker.enter()
+                everySubmitterFinished.enter()
+                let submitter = Thread {
+                    StackSafeExecutor.withLargeStack {
+                        everySubmitterIsOnAWorker.leave()
+                        everySubmitterIsOnAWorker.wait()
+                        let printed = DispatchSemaphore(value: 0)
+                        Task.detached(priority: .userInitiated) {
+                            _ = await node.print(using: .default)
+                            printed.signal()
+                        }
+                        printed.wait()
+                    }
+                    everySubmitterFinished.leave()
+                }
+                submitter.stackSize = StackSafetyTests.cooperativeWorkerStackSize
+                submitter.qualityOfService = .userInitiated
+                submitter.start()
+            }
+            everySubmitterFinished.wait()
+        }
+    }
 }

@@ -13,7 +13,7 @@
   **「修复后登记」和「发现后登记」一样是硬要求**：本清单是 review 流程「已裁决即跳过」
   的依据，所以漏登记已修项会让整族继续挂着「暂缓」标签，把其中尚未修的那处一并遮住——
   这在 2026-08-16 真实发生过一次，详见第 1 条。
-- **第二部分（文末「误报与非缺陷」，N1–N24）**：经查证**判定为误报或刻意设计**的 review
+- **第二部分（文末「误报与非缺陷」，N1–N25）**：经查证**判定为误报或刻意设计**的 review
   发现。记录发现内容、裁决结论、理由与裁决日期，目的是让同一个发现不必被反复重新推导。
 
 - **记录日期**：2026-07-30（PR #6 review 期间逐条用复现测试确认）。
@@ -104,6 +104,27 @@
   - 补上打印比对的 oracle 又翻出四类与工具链不一致的打印（P-1 至 P-4）。维护者决定修前三类，
     第四类（8 条 Swift 3 旧 mangling）不修，记为 **N24**。打印相关的修复与这四类差异的细节记在
     [AlignmentGaps.md 的「打印文本对齐」](AlignmentGaps.md#打印文本对齐2026-10-27全项目-review)。
+- **2026-12-05 更新（首次代码库体检，`next` @ `0d5ce10`）**：体检报告与账本在
+  [Reviews/CodebaseAudits/](Reviews/CodebaseAudits/README.md)。确认的 7 条严重问题全部修复、不进本文件，
+  每条都带修复前失败、修复后通过的回归测试：
+  - 两处对构造输入的栈溢出：`Demangler.popTopLevelChildren` 每个 partial-apply forwarder 递归一层（改为与
+    上游相同的循环），`.useExistentialAny` 下三个 existential 打印函数绕开 `printName` 的互递归（深度计数
+    补在 `printExistentialConstraint` 里）。详见 [StackSafety.md 第九节](StackSafety.md)。
+  - 四类与上游的偏离：漏移植的拒绝守卫（type mangling 须恰好剩一个节点、`K`/`k` thunk 至少一个类型、
+    `Tf` 常量传播的 key path 与 struct 缺类型、新格式数字超过 `Int32.max`）、type symbolic reference
+    挂上全部泛型实参表、`0x0A` 的 directness、后缀转义。详见
+    [AlignmentGaps.md 的「代码库体检」一节](AlignmentGaps.md)。
+  - 第 7 条（`executeAsync` 的跳转排在同步等待它的 worker 后面、永久死锁）也已修复：跳转改用阻塞
+    提交的突发额度。修复前 `StackSafetyTests.blockedWorkersDoNotStrandTheAsyncPrintTheyWaitFor` 在子进程
+    里卡到 30 秒闹钟，修复后通过。N2 的旧理由覆盖不到它：等待环来自调用方的阻塞，不来自
+    `executeAsync` 自己（见 N2 的补记）。
+  - 新增 **N25**（`inorder()` 只走前两个子节点）：不修。
+  - 同批删掉 7 处零调用的私有死代码（Remangler 的 `Character` 版字符判断与一份死的标准类型替换表、
+    `SpecializationPass` 枚举、Demangler 的 `archetypeName` 等），合并两份运算符映射表和三份嵌套名打印。
+  - 验证修复时撞上一次**大栈线程池丢唤醒**：全量测试开头卡死，默认档类池队列里有 28 项、46 个 worker
+    全睡在条件变量上，对它的 `NSCondition` 手动 `broadcast` 一次即恢复。按代码（入队、`signal()` 与谓词
+    检查都在同一把锁内）不应发生；干净重跑没有复现，成因未定位，维护者决定先写压力测试复现。证据见
+    [体检报告的「处理结果」](Reviews/CodebaseAudits/CodebaseAudit20261205.md)。
 
 ---
 
@@ -415,6 +436,12 @@ stranding 缺陷而存在（见 `LargeStackThreadPoolTests`）。在 OS 已无�
 `LargeStackTaskExecutorTests.jobsStrandedByAThreadCreationCollapseRunOffTheEnqueuingThreads`
 钉住。**阻塞跳转用的 `LargeStackThreadPool.shared` 维持原裁决**：它的提交方正阻塞等自己的
 任务，没有 dispatch 这条不占用调用线程的退路可走。
+
+**2026-12-05 补记**：原裁决里「挂起的 task 不占用线程，因此不构成等待环」只对了一半。
+task 本身不占线程，但等它的可能是一条在 `withLargeStack` 里阻塞的 pool worker；某类 worker
+全这样阻塞时，守稳态上限的跳转排在它们后面、永远没人跑（代码库体检第 7 条，已复现）。
+`executeAsync` 因此改用突发额度。不加 `isRunningOnPoolWorker` 守卫的结论不变：worker 的 8MB 栈
+仍让它在提交点之前就地返回。
 
 ## N3. `DemanglingPrinter.printRoot` 是 internal，SPI 消费方无法调用
 
@@ -870,4 +897,24 @@ job 同样停在原优先级的 dispatch 队列里，所以这不是本执行器
 这 8 条在 `UpstreamManglingsTests.adjudicatedSwift3Lines` 里以 `withKnownIssue` 标记，而不是跳过：
 哪天修好了其中一条，测试会因「已知问题没有出现」而失败，提醒把它从清单移除。
 
-**裁决日期**：2026-10-27。
+**2026-12-05 并入一处（代码库体检补漏）**：Swift 3 路径的 `silBoxTypeWithLayout`（`B` 分支）读字段
+类型时调的是新格式的 `demangleType()`，那个函数会重置整个 demangler、从头重新解析；上游 `OldDemangler`
+这里调的是它自己的 Swift 3 版。后果是这类符号解析失败，不会崩溃。同属上面的旧格式路径，按同一理由
+不修（维护者决定）。
+
+**裁决日期**：2026-10-27；silBox 一处 2026-12-05。
+
+## N25. `inorder()` 只访问前两个子节点（2026-12-05 代码库体检）
+
+**发现内容**：`Store/DemanglingNode+Sequence.swift` 的 `InorderSequence` 只走 `children.first` 与
+`children[1]`，第三个及以后的子树被静默跳过。函数签名、bound generic、tuple 等节点常有三个以上子节点，
+对它们调公开的 `inorder()` 会少列节点。自初始提交（`6036eaa`）就是这样，泛化到 `DemanglingNode` 时
+（`d9e7c66`）原样搬了过来。
+
+**裁决：不修（维护者决定）。** 仓库内、MachOSwiftSection、RuntimeViewer 都没有调用方；而中序遍历只对
+二叉树有定义，n 叉节点上「自身排在哪个子节点之后」没有唯一答案，修成任何一种都是在替调用方做选择。
+
+**重新判断的条件**：出现调用方，或要给遍历 API 写使用文档时——那时在文档里注明它只对二叉节点有意义，
+或明确定为「首子树、自身、其余子树」再改。
+
+**裁决日期**：2026-12-05。

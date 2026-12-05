@@ -119,10 +119,13 @@ public enum StackSafeExecutor {
             return try block()
         }
         let outcome: Result<Success, Failure>? = await withCheckedContinuation { continuation in
-            // A suspended task occupies no thread, so this submission cannot be
-            // part of a wait cycle and does not get the overflow allowance that
-            // keeps blocked callers from deadlocking each other.
-            let accepted = LargeStackThreadPool.shared.trySubmit(allowingOverflow: false) {
+            // The suspended task occupies no thread, but whoever awaits it may:
+            // a worker blocked inside `withLargeStack` on a semaphore until this
+            // task finishes. With every worker of the class blocked that way, a
+            // hop held to the steady-state limit queues behind its own waiters
+            // and nothing runs it (codebase audit 2026-12-05, #7). So it takes
+            // the overflow allowance blocking callers take, for the same reason.
+            let accepted = LargeStackThreadPool.shared.trySubmit(allowingOverflow: true) {
                 do throws(Failure) {
                     continuation.resume(returning: .success(try block()))
                 } catch {

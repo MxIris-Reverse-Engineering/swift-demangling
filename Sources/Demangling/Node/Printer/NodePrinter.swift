@@ -202,13 +202,14 @@ public struct DemanglingPrinter<Target: NodePrinterTarget, SomeNode: DemanglingN
 
     /// The `#N` discriminator displayed for a node index.
     ///
-    /// `demangleIndex` rejects `UInt64.max` and then returns `value + 1`, so a
-    /// mangled index of `UInt64.max - 1` legitimately arrives here already
-    /// saturated and the display increment has nowhere to go. Printing is
-    /// public and non-throwing — there is no error channel to reject it the
-    /// way `demangleAsNode` rejects a malformed index — so the value wraps and
-    /// the wrap is logged. Without the log a malformed symbol would render an
-    /// ordinary-looking `#0` and leave no trace at all.
+    /// The demangler never produces a saturated index — since the codebase
+    /// audit of 2026-12-05 it rejects every index past `Int32`, as upstream
+    /// does — but printing is public and prints trees callers assemble
+    /// themselves, where a `UInt64.max` index leaves the display increment
+    /// nowhere to go. Printing is non-throwing — there is no error channel to
+    /// reject it the way `demangleAsNode` rejects a malformed index — so the
+    /// value wraps and the wrap is logged. Without the log a malformed tree
+    /// would render an ordinary-looking `#0` and leave no trace at all.
     ///
     /// The unsaturated path keeps trapping `+`: the guard has already ruled
     /// out the only value that could overflow it, so a trap here would mean
@@ -227,7 +228,7 @@ public struct DemanglingPrinter<Target: NodePrinterTarget, SomeNode: DemanglingN
     private func reportSaturatedDiscriminator(of kind: Node.Kind) {
         #log(
             .error,
-            "\(String(describing: kind), privacy: .public) discriminator saturates its display increment; printing #0 instead. Only a malformed mangled index reaches this value."
+            "\(String(describing: kind), privacy: .public) discriminator saturates its display increment; printing #0 instead. Only a caller-assembled tree reaches this value."
         )
     }
 
@@ -442,12 +443,7 @@ public struct DemanglingPrinter<Target: NodePrinterTarget, SomeNode: DemanglingN
         case .functionSignatureSpecializationParamKind: printFunctionSignatureSpecializationParamKind(name)
         case .functionSignatureSpecializationParamPayload:
             if let text = name.text {
-                let demangledName = (try? demangleAsNodeTransient(text))?.print(using: nestedNameOptions) ?? ""
-                if demangledName.isEmpty {
-                    target.write(text)
-                } else {
-                    target.write(demangledName)
-                }
+                writeNestedName(text)
             } else if name.hasIndex {
                 target.write("\(name.index ?? 0)")
             }
@@ -1050,12 +1046,7 @@ public struct DemanglingPrinter<Target: NodePrinterTarget, SomeNode: DemanglingN
             switch kind {
             case .constantPropInteger, .constantPropFloat:
                 guard let text = child.text else { return }
-                let demangledName = (try? demangleAsNodeTransient(text))?.print(using: nestedNameOptions) ?? ""
-                if demangledName.isEmpty {
-                    target.write(text)
-                } else {
-                    target.write(demangledName)
-                }
+                writeNestedName(text)
             case .constantPropString:
                 if let text = child.text, !text.isEmpty, text.first == "_" {
                     target.write(String(text.dropFirst()))
@@ -1063,18 +1054,21 @@ public struct DemanglingPrinter<Target: NodePrinterTarget, SomeNode: DemanglingN
                 }
                 _ = printName(child)
             case .constantPropFunction, .constantPropGlobal:
-                let text = child.text ?? ""
-                let demangledName = (try? demangleAsNodeTransient(text))?.print(using: nestedNameOptions) ?? ""
-                if demangledName.isEmpty {
-                    target.write(text)
-                } else {
-                    target.write(demangledName)
-                }
+                writeNestedName(child.text ?? "")
             default:
                 _ = printName(child)
             }
             return
         }
+    }
+
+    /// Writes a mangled name nested inside this one — a specialization
+    /// argument's payload, a propagated constant or function — demangled under
+    /// ``nestedNameOptions``, as upstream prints it, or as written when it does
+    /// not demangle.
+    private mutating func writeNestedName(_ text: String) {
+        let demangledName = (try? demangleAsNodeTransient(text))?.print(using: nestedNameOptions) ?? ""
+        target.write(demangledName.isEmpty ? text : demangledName)
     }
 
     private mutating func printFunctionSignatureSpecializationParamKind(_ name: SomeNode) {
@@ -1350,11 +1344,25 @@ public struct DemanglingPrinter<Target: NodePrinterTarget, SomeNode: DemanglingN
     /// term, as the compiler does under an existential metatype's keyword
     /// (`any (P & Q).Type`, `any (C & P).Type`) — where the bare spelling
     /// `P & Q.Type` would bind `.Type` to `Q` alone.
+    ///
+    /// Bypassing `printName` also bypasses its depth limit, so this function
+    /// keeps the same budget itself: it is on every cycle among the three
+    /// functions that print existentials here (`printExistentialMetatype`,
+    /// `printConstrainedExistential` and this one), and without the check a
+    /// chain of existential metatypes or parameterized existentials recursed
+    /// without limit and overflowed the stack (codebase audit 2026-12-05).
     private mutating func printExistentialConstraint(_ typeNode: SomeNode, parenthesizesComposition: Bool) {
         guard let constraint = typeNode.unwrappingTypeWrappers else {
             _ = printName(typeNode)
             return
         }
+        guard printDepth <= Self.maxPrintDepth else {
+            target.write("<<too complex>>")
+            truncationCount += 1
+            return
+        }
+        printDepth += 1
+        defer { printDepth -= 1 }
         let needsParentheses = parenthesizesComposition && existentialCompositionTermCount(constraint) > 1
         target.write(needsParentheses ? "(" : "")
         switch constraint.kind {
@@ -1704,14 +1712,6 @@ public struct DemanglingPrinter<Target: NodePrinterTarget, SomeNode: DemanglingN
 //        printChildren(name, separator: ".")
     }
 
-    private mutating func printImplInvocationsSubstitutions(_ name: SomeNode) {
-        if let secondChild = name.children.at(0) {
-            target.write(" for <")
-            printChildren(secondChild, separator: ", ")
-            target.write(">")
-        }
-    }
-
     private mutating func printImplPatternSubstitutions(_ name: SomeNode) {
         target.write("@substituted ")
         printFirstChild(name)
@@ -1719,12 +1719,6 @@ public struct DemanglingPrinter<Target: NodePrinterTarget, SomeNode: DemanglingN
             target.write(" for <")
             printChildren(secondChild, separator: ", ")
             target.write(">")
-        }
-    }
-
-    private mutating func printImplDifferentiability(_ name: SomeNode) {
-        if let text = name.text, !text.isEmpty {
-            target.write("\(text) ")
         }
     }
 
@@ -2712,23 +2706,26 @@ public struct DemanglingPrinter<Target: NodePrinterTarget, SomeNode: DemanglingN
         }
     }
 
+    /// Byte by byte, as upstream's `QuotedString` is: every control or
+    /// high-bit byte becomes `\xHH`, so a non-ASCII character spells each of
+    /// its UTF-8 bytes. This walked Unicode scalars instead, wrote non-ASCII
+    /// characters through unescaped, and spelled a control character as
+    /// `\xOptional("1")` (codebase audit 2026-12-05).
     private mutating func quotedString(_ value: String) {
+        let hexadecimalDigits: [Character] = Array("0123456789ABCDEF")
         target.write("\"")
-        for c in value.unicodeScalars {
-            switch c {
-            case "\\": target.write("\\\\")
-            case "\t": target.write("\\t")
-            case "\n": target.write("\\n")
-            case "\r": target.write("\\r")
-            case "\"": target.write("\\\"")
-            case "\0": target.write("\\0")
+        for byte in value.utf8 {
+            switch byte {
+            case UInt8(ascii: "\\"): target.write("\\\\")
+            case UInt8(ascii: "\t"): target.write("\\t")
+            case UInt8(ascii: "\n"): target.write("\\n")
+            case UInt8(ascii: "\r"): target.write("\\r")
+            case UInt8(ascii: "\""): target.write("\\\"")
+            case 0: target.write("\\0")
+            case ..<0x20, 0x7F...:
+                target.write("\\x" + String(hexadecimalDigits[Int(byte >> 4)]) + String(hexadecimalDigits[Int(byte & 0xF)]))
             default:
-                if c < UnicodeScalar(0x20) || c == UnicodeScalar(0x7F) {
-                    target.write("\\x")
-                    target.write(String(describing: ((c.value >> 4) > 9) ? UnicodeScalar(c.value + UnicodeScalar("A").value) : UnicodeScalar(c.value + UnicodeScalar("0").value)))
-                } else {
-                    target.write(String(c))
-                }
+                target.write(String(UnicodeScalar(byte)))
             }
         }
         target.write("\"")

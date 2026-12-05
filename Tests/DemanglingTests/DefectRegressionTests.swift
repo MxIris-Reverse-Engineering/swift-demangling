@@ -1129,39 +1129,53 @@ struct DefectRegressionTests {
         }
     }
 
-    /// The printer's discriminator increments must not trap. `demangleIndex`
-    /// rejects `UInt64.max` and then returns `value + 1`, so it legitimately
-    /// hands back `UInt64.max` for the input one below it; six printer sites
-    /// then added 1 again on the same `UInt64`.
+    /// The printer's discriminator increments must not trap. Six printer
+    /// sites add 1 to a node's `UInt64` index to display `#N`, which traps on
+    /// `UInt64.max`.
+    ///
+    /// The demangler can no longer produce that index: since the codebase
+    /// audit of 2026-12-05 it rejects every index past `Int32`, as upstream
+    /// does. The printer is still public and prints trees callers assemble
+    /// themselves (`NodeBuilder`, `Node.create`, `Node.Rewriter`), so the
+    /// trees here are built that way — the demangled `_` form, with its
+    /// discriminator rewritten to `UInt64.max`.
     ///
     /// Unlike the demangler members of this family, `print(using:)` is public
     /// and **non-throwing** — there is no error channel, so the saturated case
     /// is wrapped and logged (``DemanglingDiagnostics``) rather than rejected.
     /// `main` traps too.
     ///
-    /// Neither existing guard could see these: the source scan reads only
-    /// `Demangler.swift`, and the exit test above never prints.
-    ///
     /// Asserting the exact rendering, not merely the absence of a trap: `#0`
     /// is reachable only through the guard branch that emits the log, so the
     /// expectations below also pin that the diagnostic path is the one taken.
     @Test func printerDiscriminatorIncrementsDoNotTrap() async throws {
         await #expect(processExitsWith: .success) {
-            let explicitClosure = try demangleAsNode("$s4main1fyyFyycfU18446744073709551614_")
+            let explicitClosure = try Self.saturatingDiscriminators(of: demangleAsNode("$s4main1fyyFyycfU_"))
             #expect(explicitClosure.print(using: .default) == "closure #0 () -> () in main.f() -> ()")
 
-            let implicitClosure = try demangleAsNode("$s4main1fyyFyycfu18446744073709551614_")
+            let implicitClosure = try Self.saturatingDiscriminators(of: demangleAsNode("$s4main1fyyFyycfu_"))
             #expect(implicitClosure.print(using: .default) == "implicit closure #0 () -> () in main.f() -> ()")
 
             // `.localDeclName` prints its discriminator under `.default`
             // (`displayLocalNameContexts` is in the default option set).
-            let localDeclName = try demangleAsNode("_$s9localtest5outeryyF11LocalStructL18446744073709551614_V6methodyyF")
+            let localDeclName = try Self.saturatingDiscriminators(of: demangleAsNode("_$s9localtest5outeryyF11LocalStructL_V6methodyyF"))
             #expect(localDeclName.print(using: .default) == "method() -> () in LocalStruct #0 in localtest.outer() -> ()")
 
             // The ordinary discriminators still render as before.
             let closure = try demangleAsNode("$s4main1fyyFyycfU_")
             #expect(closure.print(using: .default) == "closure #1 () -> () in main.f() -> ()")
         }
+    }
+
+    /// `tree` with every `.number` node's index replaced by `UInt64.max` —
+    /// the discriminator no demangled tree can carry any more.
+    private static func saturatingDiscriminators(of tree: Node) -> Node {
+        final class DiscriminatorSaturator: Node.Rewriter {
+            override func visit(_ node: Node) -> Node {
+                node.kind == .number ? Node.create(kind: .number, index: .max) : node
+            }
+        }
+        return DiscriminatorSaturator().rewrite(tree)
     }
 
     /// The substitution-index addition in `demangleMultiSubstitutions`, which
