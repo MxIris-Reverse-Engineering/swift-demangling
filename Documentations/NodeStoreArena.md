@@ -295,6 +295,9 @@ reference，批量管线的 cache-free 成果当场失效。
   builder 铸一个随机起点、逐个递增的 `UInt16` 签发 tag 嵌进它铸出的每个下标，
   `reference(at:)` 与 `intern(kind:children:)` 校验之——跨 builder/store 混用在开发期是
   确定性 precondition 失败，最坏的「in-range 静默读到无关子树」形态被优先拦截。
+  例外是经 `@_spi(Storage)` 的 `NodeIndex(rawValue:)` 从原始值还原的下标（下游把下标存成
+  `UInt32` 时用，见 RuntimeViewer 的提案 `draft-index-memory-slimming`）：它带保留的「未归属」
+  tag 0，任何 store 与 builder 都接受，debug 下也只查越界。
   **release 构建**下 tag 字段整个不存在（布局与行为与 0009 之前完全一致）：落在范围内
   就静默读到无关子树，落在范围外还可能因为 edges / text 偏移未经边界检查而 trap。这是
   开发错误检测，不是安全边界；同时持有多个 builder 时仍需自行保证不混用。
