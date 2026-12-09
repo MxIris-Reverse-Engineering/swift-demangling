@@ -89,7 +89,7 @@ public struct NodeReference: Sendable {
 
     @usableFromInline
     var compactNode: CompactNode {
-        store.compactNode(at: nodeIndex.rawValue)
+        store.compactNode(at: nodeIndex.rawIndex)
     }
 
     // MARK: - Accessors (mirroring Node)
@@ -104,7 +104,7 @@ public struct NodeReference: Sendable {
     /// `[depth, index]` as children rather than text) the generic parameter
     /// name is synthesized, matching what the printer expects.
     public var text: String? {
-        store.textOfNode(at: nodeIndex.rawValue)
+        store.textOfNode(at: nodeIndex.rawIndex)
     }
 
     /// This node's text as a freshly copied UTF-8 byte array. Only covers
@@ -127,7 +127,7 @@ public struct NodeReference: Sendable {
     public var textUTF8Bytes: [UInt8]? {
         let compact = compactNode
         guard case .text = compact.payloadKind else { return nil }
-        return store.withTextUTF8(at: nodeIndex.rawValue) { spanBytes in
+        return store.withTextUTF8(at: nodeIndex.rawIndex) { spanBytes in
             var copiedBytes = [UInt8]()
             copiedBytes.reserveCapacity(spanBytes.count)
             for byteOffset in 0 ..< spanBytes.count {
@@ -145,7 +145,7 @@ public struct NodeReference: Sendable {
     /// table; `.dependentGenericParamType`'s synthesized name is not stored
     /// text (use ``text`` for the composed form).
     public func withTextUTF8<Result>(_ body: (Span<UInt8>) throws -> Result) rethrows -> Result? {
-        try store.withTextUTF8(at: nodeIndex.rawValue, body)
+        try store.withTextUTF8(at: nodeIndex.rawIndex, body)
     }
 
     #if hasFeature(Lifetimes)
@@ -168,7 +168,7 @@ public struct NodeReference: Sendable {
         // append-only and every new generation copies the old prefix — so
         // this is hygiene, not a correctness fix.)
         let resolvedView = store.currentView
-        let compact = resolvedView.compactNode(at: nodeIndex.rawValue)
+        let compact = resolvedView.compactNode(at: nodeIndex.rawIndex)
         guard case .text = compact.payloadKind else { return nil }
         let start = Int(compact.payloadWord0)
         let length = Int(compact.payloadWord1)
@@ -189,13 +189,13 @@ public struct NodeReference: Sendable {
     /// canonical-equivalence semantics.
     public func isIdentifier(desired: String) -> Bool {
         guard kind == .identifier else { return false }
-        return store.nodeTextMatches(at: nodeIndex.rawValue, expected: desired)
+        return store.nodeTextMatches(at: nodeIndex.rawIndex, expected: desired)
     }
 
     /// Allocation-free witness, same strategy as `isIdentifier(desired:)`.
     public var isSwiftModule: Bool {
         guard kind == .module else { return false }
-        return store.nodeTextMatches(at: nodeIndex.rawValue, expected: stdlibName)
+        return store.nodeTextMatches(at: nodeIndex.rawIndex, expected: stdlibName)
     }
 
     /// The contents in exactly the form ``Node/contents`` reports them.
@@ -241,7 +241,7 @@ public struct NodeReference: Sendable {
     ///   key (e.g. the remangled string) — never by `ObjectIdentifier` of a
     ///   materialized node.
     public func materialize() -> Node {
-        store.materializeNode(at: nodeIndex.rawValue)
+        store.materializeNode(at: nodeIndex.rawIndex)
     }
 
     /// Whether this subtree is structurally equal to a `Node` tree
@@ -283,7 +283,7 @@ public struct NodeReference: Sendable {
                 let nodeIdentity: ObjectIdentifier
             }
             var visitedPairs = Set<VisitedPair>()
-            var pendingPairs: [(rawIndex: UInt32, node: Node)] = [(nodeIndex.rawValue, node)]
+            var pendingPairs: [(rawIndex: UInt32, node: Node)] = [(nodeIndex.rawIndex, node)]
 
             while let pair = pendingPairs.popLast() {
                 // A pair seen once contributes nothing new: on a shared DAG the
@@ -363,7 +363,7 @@ public struct NodeReference: Sendable {
                     let rightIndex: UInt32
                 }
                 var visitedPairs = Set<VisitedPair>()
-                var pendingPairs: [(leftIndex: UInt32, rightIndex: UInt32)] = [(nodeIndex.rawValue, other.nodeIndex.rawValue)]
+                var pendingPairs: [(leftIndex: UInt32, rightIndex: UInt32)] = [(nodeIndex.rawIndex, other.nodeIndex.rawIndex)]
 
                 while let pair = pendingPairs.popLast() {
                     let visitedPair = VisitedPair(
@@ -490,7 +490,7 @@ extension NodeReference: Hashable {
         return store.withView { resolvedView in
             let nodeSpan = resolvedView.nodes.span
             let edgeSpan = resolvedView.edges.span
-            let rootCompact = nodeSpan[Int(nodeIndex.rawValue)]
+            let rootCompact = nodeSpan[Int(nodeIndex.rawIndex)]
             if rootCompact.childCount == 0 {
                 let leafHasher = Node.seededDigestHasher(kind: rootCompact.kind, contents: resolvedView.contents(of: rootCompact), childCount: 0)
                 return UInt64(bitPattern: Int64(leafHasher.finalize()))
@@ -506,7 +506,7 @@ extension NodeReference: Hashable {
             var digestByIndex: [UInt32: UInt64] = [:]
             var frames: [DigestFrame] = [
                 DigestFrame(
-                    rawIndex: nodeIndex.rawValue,
+                    rawIndex: nodeIndex.rawIndex,
                     childCount: rootCompact.childCount,
                     hasher: Node.seededDigestHasher(kind: rootCompact.kind, contents: resolvedView.contents(of: rootCompact), childCount: rootCompact.childCount),
                     nextChildIndex: 0

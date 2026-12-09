@@ -25,8 +25,12 @@ public final class NodeStore: @unchecked Sendable {
     /// Indices are minted by `NodeStoreBuilder` and remain valid in the
     /// frozen store. They are only meaningful for the store they came from.
     public struct NodeIndex: Hashable, Sendable {
+        /// The node's offset in its store's node buffer. Internal under
+        /// this name because `@inlinable` code reads it and may not touch an
+        /// SPI declaration; packages that store indices compactly read it as
+        /// the `@_spi(Storage)` `rawValue`.
         @usableFromInline
-        let rawValue: UInt32
+        let rawIndex: UInt32
 
         #if DEBUG
         /// Debug-only issuance tag (proposal 0009): identifies the builder
@@ -43,24 +47,42 @@ public final class NodeStore: @unchecked Sendable {
         /// Hashing and equality include the tag in debug: same-store
         /// comparisons are unaffected, cross-store ones fail earlier —
         /// semantics only tighten.
+        ///
+        /// An index restored from its raw value (`init(rawValue:)`) carries
+        /// ``unattributedStoreTag`` instead: a `UInt32` cannot hold the tag,
+        /// so the restored index takes the tag of whichever store or builder
+        /// it is used with, and the issuance check passes it unverified.
         @usableFromInline
         let storeTag: UInt16
 
+        /// The tag of an index restored from its raw value, which every
+        /// store and builder accepts. Builders never mint it.
         @usableFromInline
-        init(rawValue: UInt32, storeTag: UInt16) {
-            self.rawValue = rawValue
+        static let unattributedStoreTag: UInt16 = 0
+
+        @usableFromInline
+        init(rawIndex: UInt32, storeTag: UInt16) {
+            self.rawIndex = rawIndex
             self.storeTag = storeTag
+        }
+
+        /// Whether a store or builder whose tag is `issuerStoreTag` accepts
+        /// this index: it minted it, or the index was restored from its raw
+        /// value and has no issuer on record.
+        @usableFromInline
+        func isAccepted(byIssuerWithStoreTag issuerStoreTag: UInt16) -> Bool {
+            storeTag == issuerStoreTag || storeTag == Self.unattributedStoreTag
         }
         #else
         @usableFromInline
-        init(rawValue: UInt32) {
-            self.rawValue = rawValue
+        init(rawIndex: UInt32) {
+            self.rawIndex = rawIndex
         }
         #endif
 
         /// Written out rather than synthesized so identity does not depend on
         /// the build configuration. With the debug-only `storeTag` folded in,
-        /// a synthesized conformance made same-`rawValue` indices from two
+        /// a synthesized conformance made same-`rawIndex` indices from two
         /// stores distinct in Debug and equal in Release — a `Set` of root
         /// indices had two members in one configuration and one in the other,
         /// so a consumer that tests in Debug and ships in Release would get
@@ -69,12 +91,12 @@ public final class NodeStore: @unchecked Sendable {
         /// `NodeStoreBuilder.intern`, which is where that diagnostic belongs.
         @inlinable
         public static func == (left: NodeIndex, right: NodeIndex) -> Bool {
-            left.rawValue == right.rawValue
+            left.rawIndex == right.rawIndex
         }
 
         @inlinable
         public func hash(into hasher: inout Hasher) {
-            hasher.combine(rawValue)
+            hasher.combine(rawIndex)
         }
     }
 
@@ -203,9 +225,9 @@ public final class NodeStore: @unchecked Sendable {
     @usableFromInline
     func nodeIndex(forRaw rawIndex: UInt32) -> NodeIndex {
         #if DEBUG
-        return NodeIndex(rawValue: rawIndex, storeTag: storeTag)
+        return NodeIndex(rawIndex: rawIndex, storeTag: storeTag)
         #else
-        return NodeIndex(rawValue: rawIndex)
+        return NodeIndex(rawIndex: rawIndex)
         #endif
     }
 
@@ -242,7 +264,9 @@ public final class NodeStore: @unchecked Sendable {
     /// - Precondition: `nodeIndex` was minted by this store's builder and is
     ///   within bounds. Debug builds verify the minting store through the
     ///   index's issuance tag (proposal 0009), so a foreign index fails this
-    ///   precondition deterministically during development.
+    ///   precondition deterministically during development. An index
+    ///   restored with the `@_spi(Storage)` `init(rawValue:)` has no tag to
+    ///   verify and is checked against the bound only, in Debug as in release.
     ///
     ///   In release the tag does not exist and a `NodeIndex` is a bare
     ///   offset, so only the bound can be checked; keeping indices with
@@ -257,7 +281,7 @@ public final class NodeStore: @unchecked Sendable {
     public func reference(at nodeIndex: NodeIndex) -> NodeReference {
         #if DEBUG
         precondition(
-            nodeIndex.storeTag == storeTag,
+            nodeIndex.isAccepted(byIssuerWithStoreTag: storeTag),
             "NodeIndex was minted by a different builder/store — an index is only valid in the store whose builder issued it"
         )
         #endif
@@ -265,7 +289,7 @@ public final class NodeStore: @unchecked Sendable {
         // `withView`, which on a shared store is a second locked descriptor
         // copy per minted reference (ReviewFindingsPR7 F14).
         withView { resolvedView in
-            precondition(Int(nodeIndex.rawValue) < resolvedView.nodes.count, "NodeIndex out of range for this store")
+            precondition(Int(nodeIndex.rawIndex) < resolvedView.nodes.count, "NodeIndex out of range for this store")
         }
         return NodeReference(store: self, nodeIndex: nodeIndex)
     }
@@ -422,5 +446,37 @@ public final class NodeStore: @unchecked Sendable {
     /// sharing-preservation contract.
     func materializeNode(at rawIndex: UInt32) -> Node {
         withView { $0.materializeNode(at: rawIndex) }
+    }
+}
+
+// MARK: - Raw value
+
+extension NodeStore.NodeIndex {
+    /// Restores an index from the ``rawValue`` it was stored as.
+    ///
+    /// For packages that keep indices in compact storage of their own — a
+    /// `[UInt32]` rather than a `[NodeIndex]` — and read them back into the
+    /// store that issued them. The restored index is equal to the original
+    /// and reads the same node; using it with any other store is the misuse
+    /// ``NodeStore/reference(at:)`` describes.
+    ///
+    /// Debug builds lose the issuance check on this path: `rawValue` cannot
+    /// carry the tag, so a restored index is accepted by every store and
+    /// builder and only its bound is checked. Release builds have no tag,
+    /// and there the restored index is the original bit for bit.
+    @_spi(Storage)
+    public init(rawValue: UInt32) {
+        #if DEBUG
+        self.init(rawIndex: rawValue, storeTag: Self.unattributedStoreTag)
+        #else
+        self.init(rawIndex: rawValue)
+        #endif
+    }
+
+    /// The node's offset in its store's node buffer, for storing the index
+    /// compactly; ``init(rawValue:)`` turns it back into an index.
+    @_spi(Storage)
+    public var rawValue: UInt32 {
+        rawIndex
     }
 }

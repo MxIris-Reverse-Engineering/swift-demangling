@@ -78,16 +78,20 @@ public struct NodeStoreBuilder: ~Copyable, Sendable {
     #if DEBUG
     /// Tag source: a random starting point from system entropy, then
     /// monotonic — adjacent builders (exactly the plausible misuse pairing)
-    /// always receive distinct tags, and a collision needs 65,536 builders
-    /// created in between.
+    /// always receive distinct tags, and a collision needs 65,535 builders
+    /// created in between (the unattributed tag is skipped).
     private static let nextStoreTag = Mutex<UInt16>(UInt16.random(in: .min ... .max))
     #endif
 
     private static func mintStoreTag() -> UInt16 {
         #if DEBUG
         return nextStoreTag.withLockUnchecked { storedTagValue in
-            // wrapping-audited: debug-only issuance counter — after 65_536 builders the tags repeat, which weakens the diagnostic but stays correct.
-            storedTagValue &+= 1
+            // The unattributed tag of indices restored from a raw value is
+            // never minted, so a builder's own indices are always verified.
+            repeat {
+                // wrapping-audited: debug-only issuance counter — after 65_535 builders the tags repeat, which weakens the diagnostic but stays correct.
+                storedTagValue &+= 1
+            } while storedTagValue == NodeStore.NodeIndex.unattributedStoreTag
             return storedTagValue
         }
         #else
@@ -99,9 +103,9 @@ public struct NodeStoreBuilder: ~Copyable, Sendable {
     /// tag (the tag field exists only in debug builds).
     private func mintIndex(_ rawValue: UInt32) -> NodeStore.NodeIndex {
         #if DEBUG
-        return NodeStore.NodeIndex(rawValue: rawValue, storeTag: storeTag)
+        return NodeStore.NodeIndex(rawIndex: rawValue, storeTag: storeTag)
         #else
-        return NodeStore.NodeIndex(rawValue: rawValue)
+        return NodeStore.NodeIndex(rawIndex: rawValue)
         #endif
     }
 
@@ -172,12 +176,12 @@ public struct NodeStoreBuilder: ~Copyable, Sendable {
         let childIndices = children.map { childIndex in
             #if DEBUG
             precondition(
-                childIndex.storeTag == storeTag,
+                childIndex.isAccepted(byIssuerWithStoreTag: storeTag),
                 "NodeIndex was minted by a different builder — an index is only valid in the builder (or the store frozen from it) that issued it"
             )
             #endif
-            precondition(Int(childIndex.rawValue) < nodes.count, "Child index out of range for this builder")
-            return childIndex.rawValue
+            precondition(Int(childIndex.rawIndex) < nodes.count, "Child index out of range for this builder")
+            return childIndex.rawIndex
         }
         if childIndices.isEmpty {
             return mintIndex(internLeaf(kind: kind, contents: .none))

@@ -1387,7 +1387,7 @@ struct DefectRegressionTests {
         let secondStore = secondBuilder.freeze()
 
         withExtendedLifetime((firstStore, secondStore)) {
-            if firstIndex.rawValue == secondIndex.rawValue {
+            if firstIndex.rawIndex == secondIndex.rawIndex {
                 #expect(firstIndex == secondIndex)
                 var indices: Set<NodeStore.NodeIndex> = []
                 indices.insert(firstIndex)
