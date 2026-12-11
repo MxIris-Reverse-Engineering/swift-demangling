@@ -522,7 +522,7 @@ builder 插入即 hash-consing，**同一 arena 内「索引相同」就是「�
 `rawIndex` 全部来自 store 自身的缓冲区遍历，非 public 的初始化器挡住了伪造，两种结局
 都是确定性 trap、只差诊断文案。**下次再有人提这条，先读这里。**
 
-**前提更新：维持不改，2026-12-10。** RuntimeViewer 的提案 `draft-index-memory-slimming`（索引瘦身）
+**前提更新：维持不改，2026-12-10。** RuntimeViewer 的提案 `0127-index-memory-slimming`（索引瘦身）
 把 `NodeIndex(rawValue:)` 与 `rawValue` 以 `@_spi(Storage) public` 公开，供下游把根节点下标存成
 `[UInt32]`（MachOSwiftSection 的 `RootNodeIndexTable`），上面「非 public 的初始化器挡住了伪造」这条
 前提不再成立：SPI 的使用方现在能凭任意 `UInt32` 还原一个索引。结论不变，理由换成：SPI 的契约是
