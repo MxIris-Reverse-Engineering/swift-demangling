@@ -372,7 +372,7 @@ extension NodeReference {
             store.withView { pinnedView in
                 withUnsafePointer(to: pinnedView) { viewPointer in
                     DemanglingPrinter<String, UnretainedNodeReference>.print(
-                        UnretainedNodeReference(viewPointer: viewPointer, rawIndex: nodeIndex.rawValue),
+                        UnretainedNodeReference(viewPointer: viewPointer, rawIndex: nodeIndex.rawIndex),
                         options: options
                     )
                 }
@@ -408,7 +408,7 @@ extension NodeReference {
                         // and `UnretainedNodeReference`'s own contract says
                         // not to hold one beyond the anchoring scope.
                         var printer = DemanglingPrinter<String, UnretainedNodeReference>(options: options)
-                        return printer.printRoot(UnretainedNodeReference(viewPointer: viewPointer, rawIndex: nodeIndex.rawValue))
+                        return printer.printRoot(UnretainedNodeReference(viewPointer: viewPointer, rawIndex: nodeIndex.rawIndex))
                     }
                 }
             }
@@ -432,7 +432,7 @@ extension NodeReference {
         let matchedRawIndex: UInt32? = withExtendedLifetime(store) {
             store.withView { pinnedView in
                 withUnsafePointer(to: pinnedView) { viewPointer in
-                    var pendingRawIndices: [UInt32] = [nodeIndex.rawValue]
+                    var pendingRawIndices: [UInt32] = [nodeIndex.rawIndex]
                     var visitedRawIndices: Set<UInt32> = []
                     while let rawIndex = pendingRawIndices.popLast() {
                         guard visitedRawIndices.insert(rawIndex).inserted else { continue }

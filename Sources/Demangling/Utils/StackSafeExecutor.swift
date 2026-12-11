@@ -1,4 +1,5 @@
 import Foundation
+import FoundationToolbox
 
 /// Runs the recursive demangling engines on a stack large enough for real
 /// symbols.
@@ -119,10 +120,13 @@ public enum StackSafeExecutor {
             return try block()
         }
         let outcome: Result<Success, Failure>? = await withCheckedContinuation { continuation in
-            // A suspended task occupies no thread, so this submission cannot be
-            // part of a wait cycle and does not get the overflow allowance that
-            // keeps blocked callers from deadlocking each other.
-            let accepted = LargeStackThreadPool.shared.trySubmit(allowingOverflow: false) {
+            // The suspended task occupies no thread, but whoever awaits it may:
+            // a worker blocked inside `withLargeStack` on a semaphore until this
+            // task finishes. With every worker of the class blocked that way, a
+            // hop held to the steady-state limit queues behind its own waiters
+            // and nothing runs it (codebase audit 2026-12-05, #7). So it takes
+            // the overflow allowance blocking callers take, for the same reason.
+            let accepted = LargeStackThreadPool.shared.trySubmit(allowingOverflow: true) {
                 do throws(Failure) {
                     continuation.resume(returning: .success(try block()))
                 } catch {
@@ -181,18 +185,15 @@ public enum StackSafeExecutor {
     /// 4. If the OS cannot create a thread at all, the work runs inline and
     ///    the engines' depth limits keep it from crashing.
     private static func runOnLargeStack(_ work: @escaping @Sendable () -> Void) {
-        let semaphore = DispatchSemaphore(value: 0)
-        let signalingWork: @Sendable () -> Void = {
-            work()
-            semaphore.signal()
-        }
-
         if !LargeStackThreadPool.isRunningOnPoolWorker,
-           LargeStackThreadPool.shared.trySubmit(allowingOverflow: true, signalingWork) {
-            semaphore.wait()
+           LargeStackThreadPool.shared.runAndWait(allowingOverflow: true, work) {
             return
         }
-        if spawnDedicatedLargeStackThread(signalingWork) {
+        let semaphore = DispatchSemaphore(value: 0)
+        if spawnDedicatedLargeStackThread({
+            work()
+            semaphore.signal()
+        }) {
             semaphore.wait()
             return
         }
@@ -381,9 +382,12 @@ private func resolvedSubmitterQualityOfService() -> qos_class_t {
 /// threads the pool cannot recognise, and with a hard cap the outer items
 /// would wait for inner items queued behind them. A caller that is about to
 /// block is evidence of a thread waiting, and growing for it is what breaks
-/// the cycle. Asynchronous submissions occupy no thread while suspended,
-/// cannot be part of such a cycle, and stay under the steady-state limit so a
-/// burst of them cannot inflate the pool.
+/// the cycle. ``StackSafeExecutor/executeAsync(_:)``'s hops take it too: the
+/// suspended task occupies no thread, but whoever awaits it may be a worker
+/// blocked inside ``StackSafeExecutor/withLargeStack(_:)``, and a hop held to
+/// the steady-state limit then queued behind its own waiters forever
+/// (codebase audit 2026-12-05). Only ``LargeStackTaskExecutor``'s jobs stay
+/// under the steady-state limit: no enqueuer ever blocks on one.
 ///
 /// Nesting deeper than ``burstWorkerLimit`` simultaneously blocked callers is
 /// still possible in principle; those submissions queue as before.
@@ -404,7 +408,7 @@ private func resolvedSubmitterQualityOfService() -> qos_class_t {
 /// ``QualityOfServiceClassPool``, the one type here that keeps
 /// `@unchecked Sendable` rather than moving its state into a `Mutex`; the
 /// reason is the primitive, not the pattern, and is recorded there.
-final class LargeStackThreadPool: Sendable {
+final class LargeStackThreadPool: DemanglingLogging, Sendable {
     /// The pool behind ``StackSafeExecutor``'s blocking hops.
     static let shared = LargeStackThreadPool()
 
@@ -535,7 +539,8 @@ final class LargeStackThreadPool: Sendable {
         workerThreadNamePrefix: String = LargeStackThreadPool.hopWorkerThreadNamePrefix,
         strandedWorkItemHandler: StrandedWorkItemHandler? = nil,
         simulatesSpawnFailureForTesting: Bool = false,
-        simulatedSpawnFailureDelayForTesting: TimeInterval = 0
+        simulatedSpawnFailureDelayForTesting: TimeInterval = 0,
+        dropsWakeupsForTesting: Bool = false
     ) {
         let steadyStateWorkerLimit = max(2, ProcessInfo.processInfo.activeProcessorCount)
         let burstWorkerLimit = max(32, 4 * steadyStateWorkerLimit)
@@ -550,7 +555,8 @@ final class LargeStackThreadPool: Sendable {
                 burstWorkerLimit: burstWorkerLimit,
                 strandedWorkItemHandler: strandedWorkItemHandler,
                 simulatesSpawnFailureForTesting: simulatesSpawnFailureForTesting,
-                simulatedSpawnFailureDelayForTesting: simulatedSpawnFailureDelayForTesting
+                simulatedSpawnFailureDelayForTesting: simulatedSpawnFailureDelayForTesting,
+                dropsWakeupsForTesting: dropsWakeupsForTesting
             )
         }
     }
@@ -595,6 +601,66 @@ final class LargeStackThreadPool: Sendable {
     ///   stranded-item handler sends it.
     func trySubmit(allowingOverflow: Bool, _ workItem: @escaping @Sendable () -> Void) -> Bool {
         trySubmit(allowingOverflow: allowingOverflow, submitterQualityOfService: resolvedSubmitterQualityOfService(), workItem)
+    }
+
+    /// Number of workers of one class parked waiting for work (zero for a class
+    /// this build does not pool). Exposed for tests that need a worker asleep
+    /// before they submit.
+    func currentIdleWorkerCount(for qualityOfServiceClass: qos_class_t) -> Int {
+        guard let pooledClass = PooledQualityOfServiceClass(qualityOfServiceClass) else { return 0 }
+        return classPools[pooledClass.rawValue].currentIdleWorkerCount
+    }
+
+    /// How long a blocked submitter waits before it checks its class pool for
+    /// a lost wakeup.
+    static let lostWakeupCheckInterval: DispatchTimeInterval = .seconds(1)
+
+    /// Runs `workItem` on a worker of the calling thread's class and blocks
+    /// until it has finished.
+    ///
+    /// The wait is not unconditional. Every ``lostWakeupCheckInterval`` without
+    /// a result, the submitter checks its class pool for the one state that
+    /// cannot heal by itself — work queued while workers sleep — and if it
+    /// finds it, broadcasts to the pool's condition and logs. A full test run
+    /// once stalled exactly there (codebase audit 2026-12-05: 28 items queued,
+    /// all 46 workers of the class asleep, resumed by one manual `broadcast`).
+    /// Its cause is unknown: submission and the worker's predicate check share
+    /// one lock, so this code cannot lose a signal by itself, and nine later
+    /// full runs did not repeat it. The check turns that permanent hang into a
+    /// delay of at most one interval. A slow item costs nothing: the check
+    /// finds no idle worker beside queued work, and wakes nobody.
+    ///
+    /// - Returns: `false` if the pool refused the item, which then has not run
+    ///   and is the caller's to run elsewhere.
+    func runAndWait(allowingOverflow: Bool, _ workItem: @escaping @Sendable () -> Void) -> Bool {
+        runAndWait(allowingOverflow: allowingOverflow, submitterQualityOfService: resolvedSubmitterQualityOfService(), workItem)
+    }
+
+    /// The class-explicit form of ``runAndWait(allowingOverflow:_:)``.
+    func runAndWait(allowingOverflow: Bool, submitterQualityOfService: qos_class_t, _ workItem: @escaping @Sendable () -> Void) -> Bool {
+        let finished = DispatchSemaphore(value: 0)
+        let accepted = trySubmit(allowingOverflow: allowingOverflow, submitterQualityOfService: submitterQualityOfService) {
+            workItem()
+            finished.signal()
+        }
+        guard accepted else { return false }
+        while finished.wait(timeout: .now() + Self.lostWakeupCheckInterval) == .timedOut {
+            recoverFromLostWakeup(of: submitterQualityOfService)
+        }
+        return true
+    }
+
+    /// Wakes the idle workers of one class if work is queued beside them,
+    /// and logs that it had to.
+    @inline(never)
+    private func recoverFromLostWakeup(of qualityOfServiceClass: qos_class_t) {
+        guard let pooledClass = PooledQualityOfServiceClass(qualityOfServiceClass) else { return }
+        let classPool = classPools[pooledClass.rawValue]
+        guard let stall = classPool.wakeIdleWorkersIfWorkIsQueued() else { return }
+        #log(
+            .error,
+            "Lost wakeup in \(classPool.workerThreadName, privacy: .public): \(stall.queuedCount, privacy: .public) items queued while \(stall.idleWorkerCount, privacy: .public) workers slept; woke them."
+        )
     }
 
     /// The class-explicit form of ``trySubmit(allowingOverflow:_:)``. Production
@@ -664,8 +730,14 @@ final class LargeStackThreadPool: Sendable {
         /// has to survive.
         private let simulatedSpawnFailureDelayForTesting: TimeInterval
 
-        /// See ``LargeStackThreadPool/init(stackSize:workerThreadNamePrefix:strandedWorkItemHandler:simulatesSpawnFailureForTesting:simulatedSpawnFailureDelayForTesting:)``.
+        /// See ``LargeStackThreadPool/init(stackSize:workerThreadNamePrefix:strandedWorkItemHandler:simulatesSpawnFailureForTesting:simulatedSpawnFailureDelayForTesting:dropsWakeupsForTesting:)``.
         private let strandedWorkItemHandler: StrandedWorkItemHandler?
+
+        /// Test hook: queues submissions without signalling a worker, the
+        /// state a lost condition-variable wakeup leaves behind. Never set on
+        /// the shared pool; immutable for the same reason as
+        /// ``simulatesSpawnFailureForTesting``.
+        private let dropsWakeupsForTesting: Bool
 
         init(
             pooledClass: PooledQualityOfServiceClass,
@@ -675,7 +747,8 @@ final class LargeStackThreadPool: Sendable {
             burstWorkerLimit: Int,
             strandedWorkItemHandler: StrandedWorkItemHandler?,
             simulatesSpawnFailureForTesting: Bool,
-            simulatedSpawnFailureDelayForTesting: TimeInterval
+            simulatedSpawnFailureDelayForTesting: TimeInterval,
+            dropsWakeupsForTesting: Bool
         ) {
             self.qualityOfServiceClass = pooledClass.qualityOfServiceClass
             self.workerThreadName = workerThreadNamePrefix + pooledClass.threadNameSuffix
@@ -685,6 +758,7 @@ final class LargeStackThreadPool: Sendable {
             self.strandedWorkItemHandler = strandedWorkItemHandler
             self.simulatesSpawnFailureForTesting = simulatesSpawnFailureForTesting
             self.simulatedSpawnFailureDelayForTesting = simulatedSpawnFailureDelayForTesting
+            self.dropsWakeupsForTesting = dropsWakeupsForTesting
         }
 
         private let condition = NSCondition()
@@ -699,6 +773,27 @@ final class LargeStackThreadPool: Sendable {
             condition.lock()
             defer { condition.unlock() }
             return workerCount
+        }
+
+        var currentIdleWorkerCount: Int {
+            condition.lock()
+            defer { condition.unlock() }
+            return idleWorkerCount
+        }
+
+        /// Broadcasts to the condition if work is queued while workers sleep,
+        /// returning what it found; `nil` if the pool is healthy. A worker
+        /// that has been signalled but not yet reacquired the lock still
+        /// counts as idle, so a rare healthy moment can look like a stall —
+        /// the broadcast is then a few spurious wakeups, which the workers'
+        /// predicate loop absorbs.
+        func wakeIdleWorkersIfWorkIsQueued() -> (queuedCount: Int, idleWorkerCount: Int)? {
+            condition.lock()
+            defer { condition.unlock() }
+            let queuedCount = pendingWorkItems.count - nextWorkItemIndex
+            guard queuedCount > 0, idleWorkerCount > 0 else { return nil }
+            condition.broadcast()
+            return (queuedCount, idleWorkerCount)
         }
 
         func trySubmit(allowingOverflow: Bool, _ workItem: @escaping @Sendable () -> Void) -> Bool {
@@ -736,7 +831,9 @@ final class LargeStackThreadPool: Sendable {
                 return false
             }
             pendingWorkItems.append(workItem)
-            condition.signal()
+            if !dropsWakeupsForTesting {
+                condition.signal()
+            }
             condition.unlock()
             return true
         }

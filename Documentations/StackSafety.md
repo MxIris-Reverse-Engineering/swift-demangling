@@ -107,8 +107,11 @@ depth 计数器根本没机会涨。上游 C++ 有完全相同的洞，靠「调
   的协作 / dispatch 线程跳到 worker。
 - **worker 栈 8MB**（`largeStackThreadSize`）：与主线程、与上游一致。深度常数按它校准。
 - **池化保留**（对 node store 批量场景是刚需：每次新建线程约 41µs，23 万符号就是约
-  10 秒纯开销）。稳态上限 `max(2, 核数)`，阻塞式提交可撑到 `max(32, 4×)`（扇出防互锁），
-  异步提交守稳态上限。
+  10 秒纯开销）。稳态上限 `max(2, 核数)`，阻塞式提交可撑到 `max(32, 4×)`（扇出防互锁）。
+  `executeAsync` 的跳转也用这份突发额度（2026-12-05 起）：挂起的 task 自己不占线程，但等它的
+  可能是一条在 `withLargeStack` 里阻塞的 worker；某类 worker 全这样阻塞时，守稳态上限的跳转
+  会排在等它的 worker 后面、永远没人跑（`blockedWorkersDoNotStrandTheAsyncPrintTheyWaitFor`）。
+  只有 task executor 的 job 守稳态上限（见下文）。
 - **`pthread_create` 而非 `Thread.start()`**，创建失败有返回码可查——`start()` 静默
   失败会永久毒化进程级单例。
 - **幽灵预约不再挂死任何人**：并发提交、创建全部失败时，最后一个回滚到零的提交者
@@ -249,6 +252,42 @@ depth 计数器根本没机会涨。上游 C++ 有完全相同的洞，靠「调
   跳转池 worker 上、跳转池不增长——分池与共池的判别性断言）、
   `aJobThePoolCannotTakeStillRunsOnALargeStackThread`（池建不出线程时 job 落在 16MB 专用线程）、
   以及上面四条深度测试。
+
+### 九、2026-12-05 代码库体检补上的两处递归
+
+调用图审计（建 SCC、删掉候选汇聚点再跑一遍）当年只对 remangler 做过。首次代码库体检用同样的环检测扫了
+打印器和 demangler，又找到两处不汇聚到任何深度检查入口的递归，都能用构造输入打爆栈，已修：
+
+- **`Demangler.popTopLevelChildren`**：每遇到一个 partial-apply forwarder 就递归一层。`TA` 只压一个
+  无参数的单例节点、不消费别的输入，于是 `"$s" + 20 万个 "TA"` 从默认入口 `demangleAsNode` 就能把 8MB
+  worker 打爆（debug 实测 SIGBUS）。上游 `demangleSymbol` 是循环，把 `Parent` 下移到 forwarder；现在照
+  这个形状写：先按层收集子节点，栈清空后从最内层往外折叠。它是自递归，不在第五节的整树遍历清单里，也
+  不在 `AGENTS.md`「Still recursive and deliberately so」的清单里——就是被漏掉了。
+- **`.useExistentialAny` 下的三个 existential 打印函数**：`printExistentialMetatype`、
+  `printConstrainedExistential` 都经 `printExistentialConstraint` 打印内层，内层又可能是同类节点。它们
+  为了让 `any` 关键字不进片段缓存而绕开 `printName`，也就一并绕开了唯一的深度计数，于是一串存在元类型
+  （`Xp`）或参数化存在类型（`XP`）没有上限地递归。选项关闭时同一棵树在 `maxPrintDepth` 处输出
+  `<<too complex>>`。现在由 `printExistentialConstraint` 自己检查、递增 `printDepth`：三者之间的每个环都
+  经过它。
+
+**教训**：深度上限只管经过 `printName` / `mangle(_:depth:)` 的路径。新增绕开它们的打印路径，或
+demangler 里新的自递归，都要重跑一次环检测。只给打印函数名建边、排除 `printName` 后用 `tsort` 找环就够
+快：改动前的打印器没有环，改动后只有上面这一组。
+
+回归测试：`StackSafetyTests.existentialSpellingsStopAtTheDepthLimit`（2000 层，两种形状，在 256MB 线程上
+打印，修复前不出现 `<<too complex>>`）、`StackSafetyTests.longRunOfPartialApplyForwardersDemanglesWithoutOverflowing`
+（exit test，修复前子进程 SIGBUS），以及 `UpstreamGuardParityTests.partialApplyForwardersNestAsTheToolchainNestsThem`
+（改成循环后树形仍与工具链逐字节一致）。
+
+### 十、同步跳转的丢唤醒兜底（2026-12-05）
+
+验证体检修复时，一次全量测试卡死在默认档类池：队列里有活，46 个 worker 全睡在条件变量上，手动
+`broadcast` 一次即恢复。成因未定位、之后也没有复现，详见 [KnownIssues 第 7 条](KnownIssues.md)。
+
+兜底放在等待方：`LargeStackThreadPool.runAndWait` 每秒醒一次，在锁内检查本档池「有排队、又有空闲 worker」，
+命中才 `broadcast` 并记日志。放在等待方而不是 worker 上，是因为空闲 worker 定时醒来会让一个空闲进程里
+几十条线程每秒都被调度，而等待方只在一次跳转超过一秒时才多做一次加锁检查。异步跳转和 task executor 的
+job 没有会超时的等待者，不在兜底范围内。回归测试：`LargeStackThreadPoolTests.aBlockedHopRecoversFromALostWakeup`。
 
 ## 曾经的方案与撤回原因
 

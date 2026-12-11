@@ -97,24 +97,41 @@ extension Demangler {
         scanner.reset()
     }
 
+    /// The children of the `.global` node: the function attributes popped from
+    /// the top of the stack, then whatever the stack still holds. Each
+    /// partial-apply forwarder nests everything popped after it, as upstream's
+    /// `demangleSymbol` does by moving its `Parent` down to the forwarder.
+    ///
+    /// A loop, like upstream's, not a recursion per forwarder: `TA` pushes a
+    /// parameterless node without consuming anything else, so a symbol of a
+    /// few hundred thousand `TA`s recursed that deep and overflowed the stack
+    /// from the default entry point (codebase audit 2026-12-05). Each level's
+    /// children are collected first, and the forwarders are folded in from the
+    /// innermost out once the stack is drained.
     private mutating func popTopLevelChildren() throws(DemanglingError) -> [Node] {
-        var children: [Node] = []
+        var childrenByLevel: [[Node]] = [[]]
+        var forwardersByLevel: [Node] = []
         while let funcAttr = pop(where: { $0.isFunctionAttr }) {
             switch funcAttr.kind {
             case .partialApplyForwarder,
                  .partialApplyObjCForwarder:
-                let nestedChildren = try popTopLevelChildren()
-                children.append(funcAttr.addingChildren(nestedChildren))
-                return children
+                forwardersByLevel.append(funcAttr)
+                childrenByLevel.append([])
             default:
-                children.append(funcAttr)
+                childrenByLevel[childrenByLevel.count - 1].append(funcAttr)
             }
         }
         for name in nameStack {
             switch name.kind {
-            case .type: try children.append(require(name.children.first))
-            default: children.append(name)
+            case .type: try childrenByLevel[childrenByLevel.count - 1].append(require(name.children.first))
+            default: childrenByLevel[childrenByLevel.count - 1].append(name)
             }
+        }
+        var children = childrenByLevel.removeLast()
+        while let forwarder = forwardersByLevel.popLast() {
+            var enclosingChildren = childrenByLevel.removeLast()
+            enclosingChildren.append(forwarder.addingChildren(children))
+            children = enclosingChildren
         }
         return children
     }
@@ -141,15 +158,19 @@ extension Demangler {
         return createNode(kind: .global, children: topLevelChildren)
     }
 
+    /// A type mangling is valid only when its operators leave exactly one node
+    /// on the stack, as in upstream's `Demangler::demangleType`. This used to
+    /// return the top node and ignore the rest — `SiSS` read as `Swift.String`
+    /// — and to turn an empty stack into a `.suffix` of the whole input
+    /// instead of failing, so a malformed metadata name came back as a type
+    /// rather than an error (codebase audit 2026-12-05).
     package mutating func demangleType() throws(DemanglingError) -> Node {
         reset()
 
         try parseAndPushNames()
-        if let result = pop() {
-            return result
-        }
-
-        return createNode(kind: .suffix, text: scanner.materializeWholeInput())
+        let result = try require(pop())
+        try require(nameStack.isEmpty)
+        return result
     }
 
     private mutating func parseAndPushNames() throws(DemanglingError) {
@@ -295,8 +316,17 @@ extension Demangler {
         }
     }
 
+    /// Upstream's `demangleNatural` accumulates in a 32-bit `int` and fails
+    /// once the digits overflow it, so a natural past `Int32.max` is a symbol
+    /// the toolchain rejects (`$s4main3fooyyFTv3000000000_`). The scanner's
+    /// `conditionalInt` reads up to `UInt64.max` because the Swift 3 path
+    /// shares it, and upstream's old demangler does read 64-bit naturals;
+    /// the narrower bound belongs here, on the current mangling's reader
+    /// (codebase audit 2026-12-05).
     private mutating func demangleNatural() throws(DemanglingError) -> UInt64? {
-        return try scanner.conditionalInt()
+        guard let value = try scanner.conditionalInt() else { return nil }
+        try require(value <= Int32.max)
+        return value
     }
 
     private mutating func demangleIndex() throws(DemanglingError) -> UInt64 {
@@ -305,12 +335,11 @@ extension Demangler {
         }
         let value = try require(demangleNatural())
         try scanner.match(scalar: "_")
-        // conditionalInt deliberately wraps on absurd digit strings
-        // (upstream behavior), so a malformed input can park the natural at
-        // UInt64.max and the increment below would trap — public entries
-        // must throw on malformed input, never trap (integer-trap family;
-        // exit-tested in DefectRegressionTests).
-        try require(value != UInt64.max)
+        // Upstream returns `num + 1` in an `int`, which no longer fits when the
+        // natural is `INT_MAX`; the toolchain rejects that index
+        // (`$s4main3fooyyFTv2147483647_`). Throwing here also keeps the
+        // increment below from ever trapping.
+        try require(value < Int32.max)
         return value + 1
     }
 
@@ -1261,8 +1290,15 @@ extension Demangler {
     }
 
     private mutating func demangleBoundGenericArgs(nominal: Node, array: [Node], index: Int) throws(DemanglingError) -> Node {
+        try require(index < array.count)
+
+        // A symbolic reference takes every argument list its inner types left
+        // over — the lists from `index` on, outermost first — as upstream's
+        // loop down to `TypeListIdx` does. Taking all of them hung an inner
+        // type's arguments on the reference a second time
+        // (codebase audit 2026-12-05).
         if nominal.kind == .typeSymbolicReference || nominal.kind == .protocolSymbolicReference {
-            let remaining = array.reversed().flatMap { $0.children }
+            let remaining = array[index...].reversed().flatMap { $0.children }
             return createNode(kind: .boundGenericOtherNominalType, children: [createNode(kind: .type, child: nominal), createNode(kind: .typeList, children: remaining)])
         }
 
@@ -1829,14 +1865,12 @@ extension Demangler {
             }
 
             let isSerialized = scanner.conditional(string: "q")
-            var types = [Node]()
-            var node = pop(kind: .type)
-            repeat {
-                if let node {
-                    types.append(node)
-                }
-                node = pop(kind: .type)
-            } while node != nil && node?.kind == .type
+            // At least one type: upstream fails when the first node it pops is
+            // not one (codebase audit 2026-12-05).
+            var types = try [require(pop(kind: .type))]
+            while let typeNode = pop(kind: .type) {
+                types.append(typeNode)
+            }
 
             var resultChildren: [Node]
             if let n = pop() {
@@ -2120,11 +2154,14 @@ extension Demangler {
                     while let typeNode = pop(kind: .type) {
                         param = param.addingChild(typeNode)
                     }
+                // The types are required: upstream's `addChild` turns a missing
+                // one into a failed demangle, where skipping it accepted a
+                // symbol the toolchain rejects (codebase audit 2026-12-05).
                 case .constantPropKeyPath:
-                    if let type1 = pop(kind: .type) { param = param.addingChild(type1) }
-                    if let type2 = pop(kind: .type) { param = param.addingChild(type2) }
+                    param = try param.addingChild(require(pop(kind: .type)))
+                    param = try param.addingChild(require(pop(kind: .type)))
                 case .constantPropStruct:
-                    if let typeNode = pop(kind: .type) { param = param.addingChild(typeNode) }
+                    param = try param.addingChild(require(pop(kind: .type)))
                     continue
                 case .constantPropFunction, .constantPropGlobal, .constantPropString:
                     break
@@ -2243,14 +2280,6 @@ extension Demangler {
         default: throw failure
         }
         return createNode(kind: kind, children: children)
-    }
-
-    private mutating func addFuncSpecParamNumber(param: Node, kind: FunctionSigSpecializationParamKind) throws(DemanglingError) -> Node {
-        let kindChild = createNode(kind: .functionSignatureSpecializationParamKind, contents: .index(kind.rawValue))
-        let str = scanner.readWhile { $0.isDigit }
-        try require(!str.isEmpty)
-        let payloadChild = createNode(kind: .functionSignatureSpecializationParamPayload, contents: .text(str))
-        return param.addingChildren([kindChild, payloadChild])
     }
 
     /// Reads one decimal digit and returns its numeric value.
@@ -3183,11 +3212,6 @@ private struct ScalarScanner: ~Escapable {
         let textRange = offset ..< bytes.count
         offset = bytes.count
         return materializeText(in: textRange)
-    }
-
-    /// The whole input as a `String`, regardless of the current position.
-    func materializeWholeInput() -> String {
-        materializeText(in: 0 ..< bytes.count)
     }
 
     /// Materializes a byte range of the input through the entry-selected
@@ -4206,28 +4230,5 @@ extension Demangler {
         }
 
         return createNode(kind: k, text: identifier)
-    }
-}
-
-private func archetypeName(_ index: UInt64, _ depth: UInt64) -> String {
-    var result = ""
-    var i = index
-    repeat {
-        result.unicodeScalars.append(UnicodeScalar(("A" as UnicodeScalar).value + UInt32(i % 26))!)
-        i /= 26
-    } while i > 0
-    if depth != 0 {
-        result += depth.description
-    }
-    return result
-}
-
-extension String.UnicodeScalarView {
-    fileprivate func reduceThrowable<Result, E: Error>(_ initialResult: Result, _ nextPartialResult: (Result, Unicode.Scalar) throws(E) -> Result) throws(E) -> Result {
-        do {
-            return try reduce(initialResult, nextPartialResult)
-        } catch {
-            throw error as! E
-        }
     }
 }

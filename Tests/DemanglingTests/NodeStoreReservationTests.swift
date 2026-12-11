@@ -26,7 +26,7 @@ import Testing
             let unreservedRootIndex = try unreservedBuilder.demangle(mangledSymbol)
             let reservedRootIndex = try reservedBuilder.demangle(mangledSymbol)
             #expect(
-                unreservedRootIndex.rawValue == reservedRootIndex.rawValue,
+                unreservedRootIndex.rawIndex == reservedRootIndex.rawIndex,
                 "Reservation must not change interning order or results"
             )
             unreservedRootIndices.append(unreservedRootIndex)
@@ -52,7 +52,7 @@ import Testing
         builder.reserveCapacity(expectedSymbolCount: 50_000)
         let secondRootIndex = try builder.demangle(Self.sampleSymbols[0])
         #expect(
-            firstRootIndex.rawValue == secondRootIndex.rawValue,
+            firstRootIndex.rawIndex == secondRootIndex.rawIndex,
             "Rehashed tables must still deduplicate against pre-reservation entries"
         )
     }

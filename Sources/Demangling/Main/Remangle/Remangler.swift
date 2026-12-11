@@ -162,7 +162,7 @@ struct Remangler: ~Copyable {
                 // Handle operator character translation for operators
                 if node.kind.isOperatorKind {
                     for char in text {
-                        hash = combineHash(hash, translateOperatorChar(char).hashValue)
+                        hash = combineHash(hash, Self.translateOperatorChar(char).hashValue)
                     }
                 } else {
                     for char in text {
@@ -266,30 +266,6 @@ struct Remangler: ~Copyable {
         return 33 &* currentHash &+ newValue
     }
 
-    /// Translate operator character for mangling
-    /// Based on Swift's ManglingUtils.cpp translateOperatorChar
-    private func translateOperatorChar(_ char: Character) -> Character {
-        switch char {
-        case "&": return "a" // 'and'
-        case "@": return "c" // 'commercial at sign'
-        case "/": return "d" // 'divide'
-        case "=": return "e" // 'equal'
-        case ">": return "g" // 'greater'
-        case "<": return "l" // 'less'
-        case "*": return "m" // 'multiply'
-        case "!": return "n" // 'negate'
-        case "|": return "o" // 'or'
-        case "+": return "p" // 'plus'
-        case "?": return "q" // 'question'
-        case "%": return "r" // 'remainder'
-        case "-": return "s" // 'subtract'
-        case "~": return "t" // 'tilde'
-        case "^": return "x" // 'xor'
-        case ".": return "z" // 'zperiod'
-        default: return char
-        }
-    }
-
     // MARK: - Substitution Entry Creation
 
     /// Create a SubstitutionEntry for a node, using the hash cache
@@ -391,11 +367,6 @@ struct Remangler: ~Copyable {
         }
     }
 
-    /// Get total number of substitutions
-    private var substitutionCount: Int {
-        return inlineSubstitutions.count + overflowSubstitutions.count
-    }
-
     /// Try to use an existing substitution for a node
     ///
     /// - Parameters:
@@ -454,22 +425,6 @@ struct Remangler: ~Copyable {
 
     // MARK: - Word Substitution Helpers
 
-    /// Check if a character can start a word
-    private func isWordStart(_ ch: Character) -> Bool {
-        return !ch.isNumber && ch != "_" && ch != "\0"
-    }
-
-    /// Check if a character (following prevCh) defines the end of a word
-    private func isWordEnd(_ ch: Character, _ prevCh: Character) -> Bool {
-        if ch == "_" || ch == "\0" {
-            return true
-        }
-        if !prevCh.isUppercase && ch.isUppercase {
-            return true
-        }
-        return false
-    }
-
     /// Add a word to the words list
     private mutating func addWord(_ word: SubstitutionWord) {
         words.append(word)
@@ -478,11 +433,6 @@ struct Remangler: ~Copyable {
     /// Add a word replacement to the current identifier
     private mutating func addSubstWordInIdent(_ repl: WordReplacement) {
         substWordsInIdent.append(repl)
-    }
-
-    /// Clear word replacements for the current identifier
-    private mutating func clearSubstWordsInIdent() {
-        substWordsInIdent.removeAll(keepingCapacity: true)
     }
 
     // MARK: - Public API
@@ -5436,54 +5386,10 @@ extension Remangler {
         return ch >= "0" && ch <= "9"
     }
 
-    /// Returns true if the character is a hex digit (0-9, a-f, A-F)
-    @inline(__always)
-    private static func isHexDigit(_ ch: Character) -> Bool {
-        return isDigit(ch) || (ch >= "a" && ch <= "f") || (ch >= "A" && ch <= "F")
-    }
-
     /// Returns true if the character is a letter (a-z or A-Z)
     @inline(__always)
     private static func isLetter(_ ch: Character) -> Bool {
         return isLowerLetter(ch) || isUpperLetter(ch)
-    }
-
-    /// Returns true if the character is a letter or an underscore
-    @inline(__always)
-    private static func isAlpha(_ ch: Character) -> Bool {
-        return isLetter(ch) || ch == "_"
-    }
-
-    /// Returns true if the character can be part of an identifier
-    @inline(__always)
-    private static func isIdentifierChar(_ ch: Character) -> Bool {
-        return isAlpha(ch) || isDigit(ch)
-    }
-
-    /// Returns true if the character can be the first character of an identifier
-    @inline(__always)
-    private static func isStartOfIdentifier(_ ch: Character) -> Bool {
-        return isAlpha(ch)
-    }
-
-    /// Returns true if the character defines the begin of a substitution word
-    @inline(__always)
-    private static func isWordStart(_ ch: Character) -> Bool {
-        return !isDigit(ch) && ch != "_" && ch != "\0"
-    }
-
-    /// Returns true if the character (following prevCh) defines the end of a substitution word
-    @inline(__always)
-    private static func isWordEnd(_ ch: Character, _ prevCh: Character) -> Bool {
-        if ch == "_" || ch == "\0" {
-            return true
-        }
-
-        if !isUpperLetter(prevCh) && isUpperLetter(ch) {
-            return true
-        }
-
-        return false
     }
 
     // MARK: - Byte-level word predicates
@@ -5492,8 +5398,10 @@ extension Remangler {
     // scalar is several separate characters to it and none of them is a digit,
     // `_`, NUL or an upper letter. These reproduce that on `UInt8`: a byte
     // >= 0x80 fails every range test here exactly as a negative `char` does
-    // upstream. `mangleIdentifier` must use these rather than the `Character`
-    // forms above, because its positions index the UTF-8 buffer.
+    // upstream. `mangleIdentifier` uses these, not `Character` predicates,
+    // because its positions index the UTF-8 buffer. (The `Character` forms of
+    // the word predicates were unused and are gone; see the 2026-12-05
+    // codebase audit.)
 
     @inline(__always)
     private static func isDigit(_ byte: UInt8) -> Bool {
@@ -5537,16 +5445,6 @@ extension Remangler {
     }
 
     // MARK: - Punycode Support
-
-    /// Returns true if the string contains any non-ASCII character
-    private static func isNonAscii(_ str: String) -> Bool {
-        for scalar in str.unicodeScalars {
-            if scalar.value >= 0x80 {
-                return true
-            }
-        }
-        return false
-    }
 
     /// Returns true if the string contains any character which may not appear in a
     /// mangled symbol string and therefore must be punycode encoded
@@ -5634,105 +5532,6 @@ extension Remangler {
         init(stringPos: Int, wordIdx: Int) {
             self.stringPos = stringPos
             self.wordIdx = wordIdx
-        }
-    }
-
-    // MARK: - Standard Type Substitutions
-
-    /// Returns the standard type kind for an 'S' substitution
-    ///
-    /// For example, 'i' for "Int", 'S' for "String", etc.
-    ///
-    /// Based on StandardTypesMangling.def from Swift compiler
-    ///
-    /// - Parameters:
-    ///   - typeName: The Swift type name
-    ///   - allowConcurrencyManglings: When true, allows the standard substitutions
-    ///     for types in the _Concurrency module that were introduced in Swift 5.5
-    /// - Returns: The substitution string if this is a standard type, nil otherwise
-    private static func getStandardTypeSubst(_ typeName: String, allowConcurrencyManglings: Bool = true) -> String? {
-        // Standard types (Structure, Enum, Protocol)
-        switch typeName {
-        // Structures
-        case "AutoreleasingUnsafeMutablePointer": return "A" // ObjC interop
-        case "Array": return "a"
-        case "Bool": return "b"
-        case "Dictionary": return "D"
-        case "Double": return "d"
-        case "Float": return "f"
-        case "Set": return "h"
-        case "DefaultIndices": return "I"
-        case "Int": return "i"
-        case "Character": return "J"
-        case "ClosedRange": return "N"
-        case "Range": return "n"
-        case "ObjectIdentifier": return "O"
-        case "UnsafePointer": return "P"
-        case "UnsafeMutablePointer": return "p"
-        case "UnsafeBufferPointer": return "R"
-        case "UnsafeMutableBufferPointer": return "r"
-        case "String": return "S"
-        case "Substring": return "s"
-        case "UInt": return "u"
-        case "UnsafeRawPointer": return "V"
-        case "UnsafeMutableRawPointer": return "v"
-        case "UnsafeRawBufferPointer": return "W"
-        case "UnsafeMutableRawBufferPointer": return "w"
-        // Enums
-        case "Optional": return "q"
-        // Protocols
-        case "BinaryFloatingPoint": return "B"
-        case "Encodable": return "E"
-        case "Decodable": return "e"
-        case "FloatingPoint": return "F"
-        case "RandomNumberGenerator": return "G"
-        case "Hashable": return "H"
-        case "Numeric": return "j"
-        case "BidirectionalCollection": return "K"
-        case "RandomAccessCollection": return "k"
-        case "Comparable": return "L"
-        case "Collection": return "l"
-        case "MutableCollection": return "M"
-        case "RangeReplaceableCollection": return "m"
-        case "Equatable": return "Q"
-        case "Sequence": return "T"
-        case "IteratorProtocol": return "t"
-        case "UnsignedInteger": return "U"
-        case "RangeExpression": return "X"
-        case "Strideable": return "x"
-        case "RawRepresentable": return "Y"
-        case "StringProtocol": return "y"
-        case "SignedInteger": return "Z"
-        case "BinaryInteger": return "z"
-        default:
-            // Concurrency types (Swift 5.5+)
-            // These use 'c' prefix: Sc<MANGLING>
-            if allowConcurrencyManglings {
-                switch typeName {
-                case "Actor": return "cA"
-                case "CheckedContinuation": return "cC"
-                case "UnsafeContinuation": return "cc"
-                case "CancellationError": return "cE"
-                case "UnownedSerialExecutor": return "ce"
-                case "Executor": return "cF"
-                case "SerialExecutor": return "cf"
-                case "TaskGroup": return "cG"
-                case "ThrowingTaskGroup": return "cg"
-                case "TaskExecutor": return "ch"
-                case "AsyncIteratorProtocol": return "cI"
-                case "AsyncSequence": return "ci"
-                case "UnownedJob": return "cJ"
-                case "MainActor": return "cM"
-                case "TaskPriority": return "cP"
-                case "AsyncStream": return "cS"
-                case "AsyncThrowingStream": return "cs"
-                case "Task": return "cT"
-                case "UnsafeCurrentTask": return "ct"
-                default:
-                    return nil
-                }
-            }
-            return nil
         }
     }
 
@@ -6034,22 +5833,6 @@ extension Remangler {
             self.node = node
             self.storedHash = storedHash
             self.treatAsIdentifier = treatAsIdentifier
-        }
-
-        /// Create an empty entry
-        static var empty: SubstitutionEntry {
-            return SubstitutionEntry(node: nil, storedHash: 0, treatAsIdentifier: false)
-        }
-
-        /// Check if this entry is empty
-        var isEmpty: Bool {
-            return node == nil
-        }
-
-        /// Check if this entry matches a given node and identifier treatment
-        func matches(node: Node?, treatAsIdentifier: Bool) -> Bool {
-            // Use pointer equality for fast path
-            return self.node === node && self.treatAsIdentifier == treatAsIdentifier
         }
 
         // MARK: - Hashable

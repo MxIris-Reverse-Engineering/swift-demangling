@@ -207,7 +207,8 @@ Pack/SILPackDirect/Indirect/PackExpansion、`Integer`、Inverse requirement、`I
 remangle；它的打印一直与上游不同，2026-10-27 才修正，见文末「打印文本对齐」）、
 `ConstValue`、`CoroFunctionPointer`、`DefaultOverride`、`DependentGenericParamValueMarker`、
 StandardTypes 替换表（含 `TaskExecutor`/`UnownedJob`/`MainActor`/`CancellationError` 等）、
-`SymbolicReferenceKind`、`Directness`、`FunctionSigSpecializationParamKind`（含 bitmask）、
+`SymbolicReferenceKind`、`Directness`（**2026-12-05 订正**：控制字符 `0x0A` 的 directness 一直与上游
+相反，当年的核对漏了，见文末「代码库体检」）、`FunctionSigSpecializationParamKind`（含 bitmask）、
 `ManglingFlavor`、`ManglingError`、function-type flags 打印、sugar、generic signature `each`/`let`/`where`。
 
 ---
@@ -389,3 +390,30 @@ Apple 6.4 的 dump 为 `Global → BuiltinBorrow → Type → Structure(Swift.In
 标记。同一次运行的全套单测：645 条 / 45 个 suite 通过、8 个已知问题（`swift test` 原始退出码 0）；
 用 Xcode 26.6 的默认工具链也能完整编译。带打印比对后，本机 cache 上整个 oracle 用时约 9 分钟，
 macOS 27.0 cache 约 12 分钟。
+
+## 代码库体检（2026-12-05）
+
+首次代码库体检（报告在 [Reviews/CodebaseAudits/](Reviews/CodebaseAudits/README.md)）逐行对照上游
+`swift-6.4.0-RELEASE` 读了 Demangle 与 Printer 模块，找到下面几处偏离。**语料 oracle 一处也看不见**：
+真实符号都是良构的，真实的 unmangled suffix 都是 ASCII，真实的 resolver 也不在嵌套泛型下交回 type
+symbolic reference。所以每条都以上游源码为准写成回归测试（`UpstreamGuardParityTests`），能用工具链 C 接口
+表达的输入同时对照 Xcode 27.2 的 `libswiftDemangle.dylib`。
+
+| 偏离 | 例子 | 上游 | 来历 | 修法 |
+|---|---|---|---|---|
+| type mangling 只取栈顶、不要求「恰好剩一个节点」；栈空时造一个 `.suffix`（整串）而不报错 | `demangleAsNode("SiSS", isType: true)` 得到 `Swift.String`；`""` 不抛错 | `Demangler::demangleType`：`if (popNode()) return nullptr;` | `6036eaa`；suffix 那一行 `ec3769a` 重写过 | 照上游：取一个、栈须为空 |
+| `K` / `k` key path thunk 允许零个类型 | `$s4main3fooyyFTK` | 第一个 pop 出的必须是 `Type` | `6036eaa` | `require` 第一个类型 |
+| `Tf` 的 constant-propagated key path / struct 缺类型时跳过 | `$s3fooTf3npSi3_n` | `addChild` 遇到 null 即失败 | `2ff3767`（对齐 6.3） | 两处都 `require` |
+| 新格式的自然数按 64 位读，接受到 `UInt64.max` | `$s4main3fooyyFTv3000000000_` | `demangleNatural` 是 32 位 `int`，溢出即失败；`demangleIndex` 返回 `num + 1`，`INT_MAX` 也被拒 | `6036eaa` | 上限放在新格式的 `demangleNatural` / `demangleIndex` 上；Swift 3 路径与上游的 `OldDemangler` 一样仍按 64 位读，所以共用的 `conditionalInt` 不动 |
+| type symbolic reference 挂上**全部**泛型实参表，内层类型已用掉的实参被重复挂到外层 | resolver 交回 type symbolic reference 时，`"\u{1}5InnerVySS_SiG"` 的外层实参成了 `[String, Int]` | 只取 `TypeListIdx` 起的表；`TypeListIdx >= size` 时失败 | `6036eaa` | `array[index...]`，并补上越界守卫 |
+| 控制字符 `0x0A`（unique extended existential type shape）的 directness 写成 `.indirect` | 交给 resolver 的 directness 错了 | `Direct` | `6036eaa` | 改为 `.direct`。MachOSwiftSection 处理这个 kind 时不看 directness，所以下游没有踩到 |
+| unmangled suffix 的引号转义：按 Unicode 标量走，非 ASCII 原样写出，控制字符写成 `\xOptional("1")` | `$sSiN.é` 打印 `"é"`，`$sSiN.\u{01}` 打印 `"\xOptional("1")"` | `QuotedString` 按 UTF-8 字节走，`< 0x20` 与 `>= 0x7F` 都写 `\xHH` | `6036eaa` | 照上游按字节转义 |
+
+另有一处与上游形状不同、但输出一致的：`popTopLevelChildren` 每个 partial-apply forwarder 递归一层，
+上游是循环。它是栈安全问题（几十万个 `TA` 即崩），记在 [StackSafety.md 第九节](StackSafety.md)；改成循环后，
+`UpstreamGuardParityTests.partialApplyForwardersNestAsTheToolchainNestsThem` 确认树形仍与工具链逐字节一致。
+
+**补漏时看到、本轮没动的一处**：Swift 3 路径的 `silBoxTypeWithLayout`（`B` 分支）读字段类型时调的是新格式的
+`demangleType()`。那个函数会重置整个 demangler、从头重新解析，上游 `OldDemangler` 这里调的是它自己的
+Swift 3 版 `demangleType`。结果只是这类符号解析失败，不会崩溃。它属于 Swift 3 旧格式路径，维护者决定
+不修，已并入 `KnownIssues.md` N24。

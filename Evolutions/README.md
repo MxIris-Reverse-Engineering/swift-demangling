@@ -61,6 +61,7 @@
 | [0018](0018-demangler-self-copy.md) | demangle 不再复制整个 Demangler，remangle 不再逐格销毁节点哈希缓存 | Implemented |
 | [0019](0019-noncopyable-demangler-and-remangler.md) | Demangler 与 Remangler 改为 `~Copyable`：「不整份复制」由编译器保证 | Implemented |
 | [0020](0020-existential-any.md) | 打印选项：给 existential 写上 `any` | Implemented |
+| [cross-repository RuntimeViewer 0127](https://github.com/MxIris-Reverse-Engineering/RuntimeViewer/blob/next/Documentations/Evolutions/0127-index-memory-slimming.md) | 索引瘦身：ObjC 成员打印时才解析，Swift 符号索引紧凑存放：由 RuntimeViewer 维护唯一提案；本库的部分是 `NodeStore.NodeIndex` 以 `@_spi(Storage)` 公开 `init(rawValue:)` 与 `rawValue`，MachOSwiftSection 把每行的根节点下标存成 `UInt32`；Debug 下由原始值还原的下标带保留的「未归属」标签，只查越界 | In Progress |
 
 ## 流程
 

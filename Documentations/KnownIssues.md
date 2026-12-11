@@ -7,13 +7,13 @@
 概念背景：`Concepts/` 下的五篇（[遍历计价](Concepts/TraversalCost.md)、
 [栈与崩溃](Concepts/RecursionAndStack.md) 与本文关系最紧）。词条速查见 [Glossary.md](Glossary.md)。
 
-- **第一部分（下方 1–6 条，其中第 1 条已关闭）**：已确认真实存在、但经维护者决定**暂缓
+- **第一部分（下方 1–7 条，其中第 1 条已关闭）**：已确认真实存在、但经维护者决定**暂缓
   修复**的问题。每条记录：现象与根因、复现方式、影响面评估、暂缓理由。修复任何一条后请
   把该条目移除并在对应演进文档中记录修复。
   **「修复后登记」和「发现后登记」一样是硬要求**：本清单是 review 流程「已裁决即跳过」
   的依据，所以漏登记已修项会让整族继续挂着「暂缓」标签，把其中尚未修的那处一并遮住——
   这在 2026-08-16 真实发生过一次，详见第 1 条。
-- **第二部分（文末「误报与非缺陷」，N1–N24）**：经查证**判定为误报或刻意设计**的 review
+- **第二部分（文末「误报与非缺陷」，N1–N25）**：经查证**判定为误报或刻意设计**的 review
   发现。记录发现内容、裁决结论、理由与裁决日期，目的是让同一个发现不必被反复重新推导。
 
 - **记录日期**：2026-07-30（PR #6 review 期间逐条用复现测试确认）。
@@ -104,6 +104,24 @@
   - 补上打印比对的 oracle 又翻出四类与工具链不一致的打印（P-1 至 P-4）。维护者决定修前三类，
     第四类（8 条 Swift 3 旧 mangling）不修，记为 **N24**。打印相关的修复与这四类差异的细节记在
     [AlignmentGaps.md 的「打印文本对齐」](AlignmentGaps.md#打印文本对齐2026-10-27全项目-review)。
+- **2026-12-05 更新（首次代码库体检，`next` @ `0d5ce10`）**：体检报告与账本在
+  [Reviews/CodebaseAudits/](Reviews/CodebaseAudits/README.md)。确认的 7 条严重问题全部修复、不进本文件，
+  每条都带修复前失败、修复后通过的回归测试：
+  - 两处对构造输入的栈溢出：`Demangler.popTopLevelChildren` 每个 partial-apply forwarder 递归一层（改为与
+    上游相同的循环），`.useExistentialAny` 下三个 existential 打印函数绕开 `printName` 的互递归（深度计数
+    补在 `printExistentialConstraint` 里）。详见 [StackSafety.md 第九节](StackSafety.md)。
+  - 四类与上游的偏离：漏移植的拒绝守卫（type mangling 须恰好剩一个节点、`K`/`k` thunk 至少一个类型、
+    `Tf` 常量传播的 key path 与 struct 缺类型、新格式数字超过 `Int32.max`）、type symbolic reference
+    挂上全部泛型实参表、`0x0A` 的 directness、后缀转义。详见
+    [AlignmentGaps.md 的「代码库体检」一节](AlignmentGaps.md)。
+  - 体检第 7 条（`executeAsync` 的跳转排在同步等待它的 worker 后面、永久死锁）也已修复：跳转改用阻塞
+    提交的突发额度。修复前 `StackSafetyTests.blockedWorkersDoNotStrandTheAsyncPrintTheyWaitFor` 在子进程
+    里卡到 30 秒闹钟，修复后通过。N2 的旧理由覆盖不到它：等待环来自调用方的阻塞，不来自
+    `executeAsync` 自己（见 N2 的补记）。
+  - 新增 **N25**（`inorder()` 只走前两个子节点）：不修。
+  - 同批删掉 7 处零调用的私有死代码（Remangler 的 `Character` 版字符判断与一份死的标准类型替换表、
+    `SpecializationPass` 枚举、Demangler 的 `archetypeName` 等），合并两份运算符映射表和三份嵌套名打印。
+  - 验证修复时撞上一次**大栈线程池丢唤醒**，成因未定位，同步跳转已加兜底，新增为第 7 条。
 
 ---
 
@@ -364,6 +382,35 @@ memo 已经封掉的同一暴露面（evolution 0006 的横向排查发现），
 回调按唯一实例触发（对齐 `Rewriter` 的纯函数要求）；或保守方案——保持逐出现语义，
 但加一个按已解码节点数计数的总量上限，超限抛 `TypeLookupError`。
 
+## 7. 大栈线程池丢唤醒：成因未定位，同步跳转已加兜底
+
+**现象**（2026-12-05，代码库体检验证修复时）：一次全量 `swift test` 在开头一两分钟内卡死，当时没有附加
+任何调试器，进程 CPU 为 0 持续 5 小时以上。lldb 读到默认档类池（`swift-demangling.large-stack-worker.default`）
+的 `pendingWorkItems` 有 28 项、`nextWorkItemIndex` 为 0，`idleWorkerCount` 与 `workerCount` 都是 46，
+全部睡在 `runWorkerLoop` 的 `condition.wait()` 上；28 个协作线程（语料 oracle）在同步跳转的信号量上等，
+正好对应这 28 项。对这个池的 `NSCondition` 手动 `broadcast` 一次，进程立即恢复推进。
+
+**根因：未定位。** 入队、`signal()` 和 worker 的谓词检查都在同一把锁内，按代码不可能丢唤醒。线索：
+libpthread（`libpthread-539`，`pthread_cond.c` 的 `_pthread_psynch_cond_signal`）在用户态序号判定「没有
+未被唤醒的等待者」或序号失步重试耗尽时，不进内核就返回，`broadcast` 走的分支不同；`NSCondition` 不检查
+返回值。这与「signal 叫不醒、broadcast 叫得醒」吻合，但没有证实。
+
+**复现情况**：之后 9 次全量运行（含 6 次带卡死监视的循环）与一个按卡死时负载造的压力测试（5 分钟）
+都没有复现，所以没有能变红的复现回路。
+
+**兜底**：`LargeStackThreadPool.runAndWait` 的等待每 `lostWakeupCheckInterval`（1 秒）超时一次，超时时
+在锁内检查本档池「有排队、又有空闲 worker」这个不会自愈的状态，命中就 `broadcast` 并记一条 `.error`
+日志（`Lost wakeup in …`）。永久卡死因此降为至多一秒的延迟；活本身跑得慢时检查找不到空闲 worker，
+不唤醒任何线程。由 `LargeStackThreadPoolTests.aBlockedHopRecoversFromALostWakeup` 钉住：用测试开关
+`dropsWakeupsForTesting` 让池丢掉每次 signal，修复前子进程卡到 30 秒闹钟，修复后约一秒完成。
+
+**仍未覆盖**：`executeAsync` 的挂起跳转与 `LargeStackTaskExecutor` 的 job 没有会超时的等待者，丢唤醒时
+仍会永久挂起。
+
+**何时重开**：日志里出现 `Lost wakeup in`，或再遇到同样的卡死时，先用只读方式（`frame variable`、读
+内存，不在进程里执行表达式——在 worker 线程上执行表达式会打断它的 `psynch` 等待、制造第二种卡死）
+读出那个池的 `NSCondition` 里条件变量的 L/S/U 序号，再判断是否为 libpthread 的问题。
+
 ---
 
 # 第二部分：误报与非缺陷（已裁决，勿重复推导）
@@ -415,6 +462,12 @@ stranding 缺陷而存在（见 `LargeStackThreadPoolTests`）。在 OS 已无�
 `LargeStackTaskExecutorTests.jobsStrandedByAThreadCreationCollapseRunOffTheEnqueuingThreads`
 钉住。**阻塞跳转用的 `LargeStackThreadPool.shared` 维持原裁决**：它的提交方正阻塞等自己的
 任务，没有 dispatch 这条不占用调用线程的退路可走。
+
+**2026-12-05 补记**：原裁决里「挂起的 task 不占用线程，因此不构成等待环」只对了一半。
+task 本身不占线程，但等它的可能是一条在 `withLargeStack` 里阻塞的 pool worker；某类 worker
+全这样阻塞时，守稳态上限的跳转排在它们后面、永远没人跑（代码库体检第 7 条，已复现）。
+`executeAsync` 因此改用突发额度。不加 `isRunningOnPoolWorker` 守卫的结论不变：worker 的 8MB 栈
+仍让它在提交点之前就地返回。
 
 ## N3. `DemanglingPrinter.printRoot` 是 internal，SPI 消费方无法调用
 
@@ -468,6 +521,15 @@ builder 插入即 hash-consing，**同一 arena 内「索引相同」就是「�
 `NodeStoreBuilder.intern` 一起点名）。上面的理由逐条复核后仍然成立：这些位置的
 `rawIndex` 全部来自 store 自身的缓冲区遍历，非 public 的初始化器挡住了伪造，两种结局
 都是确定性 trap、只差诊断文案。**下次再有人提这条，先读这里。**
+
+**前提更新：维持不改，2026-12-10。** RuntimeViewer 的提案 `0127-index-memory-slimming`（索引瘦身）
+把 `NodeIndex(rawValue:)` 与 `rawValue` 以 `@_spi(Storage) public` 公开，供下游把根节点下标存成
+`[UInt32]`（MachOSwiftSection 的 `RootNodeIndexTable`），上面「非 public 的初始化器挡住了伪造」这条
+前提不再成立：SPI 的使用方现在能凭任意 `UInt32` 还原一个索引。结论不变，理由换成：SPI 的契约是
+只还原这个 store 签发过的值（`NodeStore.swift` 里 `init(rawValue:)` 的 DocC 写明），唯一的使用方只存签发过的值、
+用 `UInt32.max` 作「没有树」的哨兵并在还原前判掉；即便违约还原了越界的值，`reference(at:)` 的
+`Int(rawIndex)` 在 32 位 `Int` 上同样是确定性 trap，与越界断言只差诊断文案。新的 SPI 使用方要遵守
+同一契约，并在还原前判掉自己的哨兵值。
 
 ## N6. 遍历原语按路径计价（枚举类）
 
@@ -870,4 +932,24 @@ job 同样停在原优先级的 dispatch 队列里，所以这不是本执行器
 这 8 条在 `UpstreamManglingsTests.adjudicatedSwift3Lines` 里以 `withKnownIssue` 标记，而不是跳过：
 哪天修好了其中一条，测试会因「已知问题没有出现」而失败，提醒把它从清单移除。
 
-**裁决日期**：2026-10-27。
+**2026-12-05 并入一处（代码库体检补漏）**：Swift 3 路径的 `silBoxTypeWithLayout`（`B` 分支）读字段
+类型时调的是新格式的 `demangleType()`，那个函数会重置整个 demangler、从头重新解析；上游 `OldDemangler`
+这里调的是它自己的 Swift 3 版。后果是这类符号解析失败，不会崩溃。同属上面的旧格式路径，按同一理由
+不修（维护者决定）。
+
+**裁决日期**：2026-10-27；silBox 一处 2026-12-05。
+
+## N25. `inorder()` 只访问前两个子节点（2026-12-05 代码库体检）
+
+**发现内容**：`Store/DemanglingNode+Sequence.swift` 的 `InorderSequence` 只走 `children.first` 与
+`children[1]`，第三个及以后的子树被静默跳过。函数签名、bound generic、tuple 等节点常有三个以上子节点，
+对它们调公开的 `inorder()` 会少列节点。自初始提交（`6036eaa`）就是这样，泛化到 `DemanglingNode` 时
+（`d9e7c66`）原样搬了过来。
+
+**裁决：不修（维护者决定）。** 仓库内、MachOSwiftSection、RuntimeViewer 都没有调用方；而中序遍历只对
+二叉树有定义，n 叉节点上「自身排在哪个子节点之后」没有唯一答案，修成任何一种都是在替调用方做选择。
+
+**重新判断的条件**：出现调用方，或要给遍历 API 写使用文档时——那时在文档里注明它只对二叉节点有意义，
+或明确定为「首子树、自身、其余子树」再改。
+
+**裁决日期**：2026-12-05。
