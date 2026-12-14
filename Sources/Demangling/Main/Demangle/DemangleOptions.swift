@@ -25,6 +25,15 @@ public struct DemangleOptions: OptionSet, Codable, Sendable {
     public static let showClosureSignature = DemangleOptions(rawValue: 1 << 20)
     public static let showModuleInDependentMemberType = DemangleOptions(rawValue: 1 << 21)
     public static let removeWeakPrefix = DemangleOptions(rawValue: 1 << 22)
+    /// Prints a type's name without its generic clauses: a bound generic type
+    /// printed without sugar loses its arguments (`Swift.Dictionary` for
+    /// `Swift.Dictionary<Swift.String, Swift.Int>`; sugar still applies, so
+    /// `[Swift.Int]` stays), and an extension context loses its generic
+    /// signature (`Swift.Optional.Child` for a type declared in
+    /// `extension Optional where Wrapped: P`).
+    ///
+    /// In the `interfaceType` presets. Upstream's demangler has no such
+    /// option.
     public static let removeBoundGeneric = DemangleOptions(rawValue: 1 << 23)
     public static let removeReferenceStoragePrefix = DemangleOptions(rawValue: 1 << 24)
     public static let displayLocalNameContexts = DemangleOptions(rawValue: 1 << 25)
