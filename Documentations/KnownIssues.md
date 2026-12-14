@@ -382,7 +382,7 @@ memo 已经封掉的同一暴露面（evolution 0006 的横向排查发现），
 回调按唯一实例触发（对齐 `Rewriter` 的纯函数要求）；或保守方案——保持逐出现语义，
 但加一个按已解码节点数计数的总量上限，超限抛 `TypeLookupError`。
 
-## 7. 大栈线程池丢唤醒：成因未定位，同步跳转已加兜底
+## 7. 大栈线程池丢唤醒：条件变量序号失步，兜底的 broadcast 也叫不醒
 
 **现象**（2026-12-05，代码库体检验证修复时）：一次全量 `swift test` 在开头一两分钟内卡死，当时没有附加
 任何调试器，进程 CPU 为 0 持续 5 小时以上。lldb 读到默认档类池（`swift-demangling.large-stack-worker.default`）
@@ -410,6 +410,21 @@ libpthread（`libpthread-539`，`pthread_cond.c` 的 `_pthread_psynch_cond_signa
 **何时重开**：日志里出现 `Lost wakeup in`，或再遇到同样的卡死时，先用只读方式（`frame variable`、读
 内存，不在进程里执行表达式——在 worker 线程上执行表达式会打断它的 `psynch` 等待、制造第二种卡死）
 读出那个池的 `NSCondition` 里条件变量的 L/S/U 序号，再判断是否为 libpthread 的问题。
+
+**再现与序号读数**（2026-12-13 至 14，JHs-Mac-Studio-Ultra，macOS 27.2，全量 `swift test` 含语料
+oracle）：开跑约 5 分钟后卡住，CPU 为 0 持续 11 小时以上。`sample` 显示 28 个协作线程在
+`LargeStackThreadPool.runAndWait` 的信号量上等，112 个 default 档 worker 全睡在 `runWorkerLoop` 的
+`condition.wait()` 上；lldb 只读读到 `pendingWorkItems` 28 项、`nextWorkItemIndex` 为 0、
+`idleWorkerCount` 与 `workerCount` 都是 112。日志 3 分钟里有 5010 条 `Lost wakeup in …`：**兜底每秒都在
+`broadcast`，一个 worker 也没醒**。该池 `NSCondition` 里的 psynch 条件变量（签名 `0x434f4e45`）序号为
+L = `0x9742d900`、S = `0x97426a00`、U = `0x9742d900`。L 等于 U 时，libpthread 认定没有未被唤醒的等待者，
+`signal` 与 `broadcast` 都不进内核直接返回（`/Volumes/AppleOSS/distribution-macOS/libpthread/src/pthread_cond.c`
+约 371 行的判断），而 112 个 worker 其实还阻塞在内核里——用户态序号与内核的等待者失步。所以上面「永久
+卡死降为至多一秒的延迟」只对「signal 叫不醒、broadcast 叫得醒」那种情形成立，对这次的序号状态无效；
+序号为何失步仍未查明。sample 与 lldb 输出存在该机器的
+`/Volumes/DerivedData/Agents.noindex/claude/Evidence/2026-12-14-swift-demangling-pool-stall/`。根治要让
+worker 的等待不再依赖 `NSCondition` 的序号（例如每个 worker 一个信号量），没有做。跑全量测试时给命令加
+超时，CPU 长时间为 0 就查日志里的 `Lost wakeup in`。
 
 ---
 
