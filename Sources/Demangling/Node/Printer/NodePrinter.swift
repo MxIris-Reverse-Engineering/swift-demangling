@@ -809,7 +809,13 @@ public struct DemanglingPrinter<Target: NodePrinterTarget, SomeNode: DemanglingN
             printFirstChild(name, prefix: "(extension in ", suffix: "):", asPrefixContext: true)
         }
         _ = printOptional(name.children.at(1))
-        _ = printOptional(!options.contains(.printForTypeName) ? name.children.at(2) : nil)
+        // The signature is a generic clause of the name, which
+        // `removeBoundGeneric` leaves out like a bound type's arguments.
+        // Printed under it with the where clause hidden, a signature that
+        // carries requirements but no parameter count — the one a reader
+        // builds from context descriptors — was nothing but `<>`.
+        let printsSignature = !options.contains(.printForTypeName) && !options.contains(.removeBoundGeneric)
+        _ = printOptional(printsSignature ? name.children.at(2) : nil)
     }
 
     private mutating func printSuffix(_ name: SomeNode) {
