@@ -105,6 +105,18 @@ node.print(using: DemangleOptions.interface.union(.useModuleSelectors))
 try demangleAsNode("$ss5Error_pSgD").print(using: DemangleOptions.default.union(.useExistentialAny))
 ```
 
+Two more opt-in options put back what tells functions apart when names are printed short. `displayGenericSpecializationArguments` writes a specialization's generic arguments after the `specialized` that `.simplified` prints alone — a function signature specialization, which has none, still reads `specialized` — and has no effect beside `displayGenericSpecializations`, whose long form already names them. `qualifyGlobalVariableOnceDeclarations` writes the context of the variables a one-time initializer initializes, which the toolchain's demangler leaves off under every option.
+
+```swift
+// specialized <Gradient.Stop> Array<A>.hash(into:)
+try demangleAsNode("$sSasSHRzlE4hash4intoys6HasherVz_tF7SwiftUI8GradientV4StopV_Tg5")
+    .print(using: DemangleOptions.simplified.union(.displayGenericSpecializationArguments))
+
+// one-time initialization function for SwiftUI.DynamicStackOrientation.defaultValue
+try demangleAsNode("$s7SwiftUI23DynamicStackOrientationV12defaultValue_WZ")
+    .print(using: DemangleOptions.default.union(.qualifyGlobalVariableOnceDeclarations))
+```
+
 ### Inspecting the Node Tree
 
 ```swift

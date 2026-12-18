@@ -25,6 +25,15 @@ public struct DemangleOptions: OptionSet, Codable, Sendable {
     public static let showClosureSignature = DemangleOptions(rawValue: 1 << 20)
     public static let showModuleInDependentMemberType = DemangleOptions(rawValue: 1 << 21)
     public static let removeWeakPrefix = DemangleOptions(rawValue: 1 << 22)
+    /// Prints a type's name without its generic clauses: a bound generic type
+    /// printed without sugar loses its arguments (`Swift.Dictionary` for
+    /// `Swift.Dictionary<Swift.String, Swift.Int>`; sugar still applies, so
+    /// `[Swift.Int]` stays), and an extension context loses its generic
+    /// signature (`Swift.Optional.Child` for a type declared in
+    /// `extension Optional where Wrapped: P`).
+    ///
+    /// In the `interfaceType` presets. Upstream's demangler has no such
+    /// option.
     public static let removeBoundGeneric = DemangleOptions(rawValue: 1 << 23)
     public static let removeReferenceStoragePrefix = DemangleOptions(rawValue: 1 << 24)
     public static let displayLocalNameContexts = DemangleOptions(rawValue: 1 << 25)
@@ -66,6 +75,34 @@ public struct DemangleOptions: OptionSet, Codable, Sendable {
     /// Not in any preset: upstream's demangler has no such option, and the
     /// presets stay byte-identical to it.
     public static let useExistentialAny = DemangleOptions(rawValue: 1 << 27)
+    /// Prints a generic specialization's arguments in a short form where
+    /// `displayGenericSpecializations` is off and a specialization reads
+    /// `specialized` alone: `specialized <SwiftUI.Gradient.Stop>
+    /// Swift.Array<A>.hash(into:)`. A specialization inside another name —
+    /// the one a partial apply forwards to — prints them too.
+    ///
+    /// Only the arguments are written, never the parameter rewrites a
+    /// function signature specialization makes (`Arg[0] = Dead`): a function
+    /// signature specialization, and a partial specialization, whose
+    /// parameter is a signature rather than arguments, still read
+    /// `specialized` alone. No effect with `displayGenericSpecializations`,
+    /// which prints the long form (`generic specialization <…> of`).
+    ///
+    /// Not in any preset: upstream's demangler has no such option, and the
+    /// presets stay byte-identical to it.
+    public static let displayGenericSpecializationArguments = DemangleOptions(rawValue: 1 << 28)
+    /// Prints a one-time initialization function or token with the context
+    /// of the variables it initializes — `one-time initialization function
+    /// for SwiftUI.CalendarKey.defaultValue` — where upstream prints the
+    /// variables' names alone, so that the initializers of every type's
+    /// `defaultValue` read the same. The context follows the options that
+    /// govern any other context (`qualifyEntities`, `displayModuleNames`,
+    /// `displayExtensionContexts`, `useModuleSelectors`, …); each variable of
+    /// a pattern binding is qualified on its own (`(main.a, main.b)`).
+    ///
+    /// Not in any preset: upstream's demangler has no such option, and the
+    /// presets stay byte-identical to it.
+    public static let qualifyGlobalVariableOnceDeclarations = DemangleOptions(rawValue: 1 << 29)
 
     public init(rawValue: Int) {
         self.rawValue = rawValue
