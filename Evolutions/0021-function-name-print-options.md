@@ -1,11 +1,11 @@
-# Draft - 打印选项：写出特化的泛型实参与 one-time init 所属的上下文
+# 0021 - 打印选项：写出特化的泛型实参与 one-time init 所属的上下文
 
-- **状态**: In Progress
+- **状态**: Implemented
 - **作者**: JH
 - **创建日期**: 2026-12-19
 - **最后更新**: 2026-12-19
 - **关联提案**: 下游 swift-disassembler 提案 `swift-function-names`（函数的显示名建在本提案的两个选项之上）
-- **实现分支 / PR**: `feature/function-name-print-options`（从 `next` 切出）
+- **实现分支 / PR**: `feature/function-name-print-options`（快进合入 `next`）
 
 ## 摘要
 
@@ -48,3 +48,4 @@
 | 2026-12-19 | `nestedNameOptions` 不透传两个选项 | 嵌套名按 `.default` 打印，前一个选项在那里不起作用；嵌套名不会是 one-time init |
 | 2026-12-19 | 验证 | 在 JHs-Mac-Studio-Ultra 上以 Xcode 27.3 的 `libswiftDemangle.dylib` 为基准：`FunctionNamePrintOptionTests` 在只声明选项、未接行为时 28 处失败，实现后全过；全量 `swift test` 683 个测试 / 50 个套件通过，原始退出码 0，与官方 demangler 逐字节对照的语料测试 5,970,696 个符号零差异，证明选项关闭时输出不变。下游探针按 `swift-function-names` 的写法重跑 macOS 27.2 SwiftUICore 的 84,377 个有名函数：修饰名不同却同名的从 19,788 降到 1,426，其中 one-time init 剩 2 个、`partial apply for specialized` 剩 6 个；952 个 `Attribute.init` 闭包分成 951 个名字 |
 | 2026-12-19 | 实现完成，待用户决定发版。配套文档：README 一段与示例、`AGENTS.md` 的 `DemangleOptions` 一条，不另写实现说明；新术语：无 | 与 0017、0020 同样的处理 |
+| 2026-12-19 | Implemented，取号 0021，随 0.7.6 发布 | 用户批准发版 |
