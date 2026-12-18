@@ -1757,11 +1757,48 @@ public struct DemanglingPrinter<Target: NodePrinterTarget, SomeNode: DemanglingN
 
     private mutating func printGlobalVariableOnceFunction(_ name: SomeNode) {
         target.write(name.kind == .globalVariableOnceToken ? "one-time initialization token for " : "one-time initialization function for ")
+        if options.contains(.qualifyGlobalVariableOnceDeclarations),
+           let context = name.children.first, shouldPrintContext(context),
+           let declarationList = name.children.at(1), declarationList.kind == .globalVariableOnceDeclList {
+            printQualifiedGlobalVariableOnceDeclList(declarationList, context: context)
+            return
+        }
         if let firstChild = name.children.first {
             _ = shouldPrintContext(firstChild)
         }
         if let secondChild = name.children.at(1) {
             _ = printName(secondChild)
+        }
+    }
+
+    /// The variables of a one-time initializer under
+    /// `.qualifyGlobalVariableOnceDeclarations`, each written after its
+    /// context the way `printEntity` writes a member after its context:
+    /// `SwiftUI.CalendarKey.defaultValue`, `(main.a, main.b)`.
+    private mutating func printQualifiedGlobalVariableOnceDeclList(_ declarationList: SomeNode, context: SomeNode) {
+        let declarations = declarationList.children
+        if declarations.count != 1 {
+            target.write("(")
+        }
+        var separator = ""
+        for declaration in declarations {
+            target.write(separator)
+            separator = ", "
+            let contextStart = target.writtenUnitCount
+            _ = printName(context)
+            if target.writtenUnitCount != contextStart {
+                if context.kind == .module {
+                    target.write(options.contains(.useModuleSelectors) ? "::" : ".")
+                } else {
+                    target.pushTypeReferenceScope(nil)
+                    target.write(".")
+                    target.popTypeReferenceScope()
+                }
+            }
+            _ = printName(declaration)
+        }
+        if declarations.count != 1 {
+            target.write(")")
         }
     }
 
@@ -2378,6 +2415,9 @@ public struct DemanglingPrinter<Target: NodePrinterTarget, SomeNode: DemanglingN
                 target.write("specialized ")
                 specializationPrefixPrinted = true
             }
+            if options.contains(.displayGenericSpecializationArguments) {
+                printGenericSpecializationArguments(name)
+            }
             return
         }
         // Only reached with generic specializations displayed, as upstream
@@ -2420,6 +2460,33 @@ public struct DemanglingPrinter<Target: NodePrinterTarget, SomeNode: DemanglingN
             }
         }
         target.write("> of ")
+    }
+
+    /// The short form `.displayGenericSpecializationArguments` asks for,
+    /// written after `specialized `: the type of each generic specialization
+    /// parameter, `<SwiftUI.Gradient.Stop> `, without the conformances the
+    /// long form appends to one. A function signature specialization has no
+    /// such parameter and writes nothing; a partial specialization's one
+    /// parameter is a generic signature, not arguments, and writes nothing
+    /// either.
+    private mutating func printGenericSpecializationArguments(_ name: SomeNode) {
+        switch name.kind {
+        case .genericPartialSpecialization,
+             .genericPartialSpecializationNotReAbstracted:
+            return
+        default:
+            break
+        }
+        var separator = "<"
+        for child in name.children where child.kind == .genericSpecializationParam {
+            guard let argument = child.children.first else { continue }
+            target.write(separator)
+            separator = ", "
+            _ = printName(argument)
+        }
+        if separator != "<" {
+            target.write("> ")
+        }
     }
 
     private mutating func printFunctionParameters(labelList: SomeNode?, parameterType: SomeNode, showTypes: Bool) {
